@@ -19,17 +19,8 @@ class HLS4MLSpecialist(BaseSpecialist):
     """
     name = "HLS4MLSpecialist"
     description = "Handles hls4ml model inspection, support checks, config generation, and conversion."
-    allowed_tools = [
-        "hls4ml.inspect_model",
-        "hls4ml.check_support",
-        "hls4ml.check_hls4ml_support",
-        "hls4ml.generate_config",
-        "hls4ml.generate_hls4ml_config",
-        "hls4ml.convert",
-        "hls4ml.convert_with_hls4ml",
-        "hls4ml.run_csim",
-        "hls4ml.run_hls4ml_csim",
-    ]
+    from ..core.role_capabilities import ROLE_TOOLS
+    allowed_tools = list(ROLE_TOOLS['HLS4MLSpecialist'])
 
     def can_handle(self, todo) -> bool:
         """Execute can_handle at the hls4ml_specialist boundary.

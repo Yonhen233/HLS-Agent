@@ -77,6 +77,7 @@ class CandidateSandbox:
         Returns:
             The structured value promised by the function signature.
         """
+        content = self._without_comments(content)
         violations: list[dict[str, Any]] = []
         for rule in self.RULES:
             for match in re.finditer(rule.pattern, content, flags=re.IGNORECASE):
@@ -100,6 +101,7 @@ class CandidateSandbox:
         The candidate may still partition compact constant weight arrays.
         """
 
+        content = self._without_comments(content)
         violations: list[dict[str, Any]] = []
         data_bitwidth = contract.get("data_bitwidth")
         if isinstance(data_bitwidth, int) and data_bitwidth > 0 and data_bitwidth % 8:
@@ -131,6 +133,19 @@ class CandidateSandbox:
                     )
                 )
         return violations
+
+    @staticmethod
+    def _without_comments(content: str) -> str:
+        # Keep columns/newlines for diagnostics, and preserve quoted includes.
+        # Strings (including raw strings) are recognized before comment tokens;
+        # e.g. a URL literal must not hide a real call later on the same line.
+        tokens = re.compile(
+            r'R"(?P<delimiter>[^()\\\s]{0,16})\([\s\S]*?\)(?P=delimiter)"'
+            r'|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\''
+            r'|//(?:\\\r?\n|[^\r\n])*|/\*[\s\S]*?\*/'
+        )
+        return tokens.sub(lambda m: re.sub(r"[^\r\n]", " ", m.group())
+                          if m.group().startswith(("//", "/*")) else m.group(), content)
 
     @staticmethod
     def _mutable_array_sizes(content: str) -> dict[str, int]:

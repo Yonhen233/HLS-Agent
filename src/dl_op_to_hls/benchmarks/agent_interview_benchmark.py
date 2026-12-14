@@ -548,8 +548,13 @@ def run_recovery_idempotency_probes(workspace_root: str | Path) -> dict[str, Any
         database = Database(temp_root / "probe.db", schema)
         queue = DurableJobQueue(database)
         first = queue.enqueue({"task": "probe"}, idempotency_key="same")
-        second = queue.enqueue({"task": "changed"}, idempotency_key="same")
-        probes.append({"name": "queue_enqueue_dedup", "passed": first["job_id"] == second["job_id"] and second["deduplicated"]})
+        second = queue.enqueue({"task": "probe"}, idempotency_key="same")
+        collision_rejected = False
+        try:
+            queue.enqueue({"task": "changed"}, idempotency_key="same")
+        except ValueError:
+            collision_rejected = True
+        probes.append({"name": "queue_enqueue_dedup", "passed": first["job_id"] == second["job_id"] and second["deduplicated"] and collision_rejected})
         claimed = queue.claim("worker-a", lease_seconds=30)
         committed = queue.commit(claimed["job_id"], "worker-a", {"status": "ok"}, commit_key="commit-1", expected_version=0)
         replayed = queue.commit(claimed["job_id"], "worker-a", {"status": "ok"}, commit_key="commit-1", expected_version=0)

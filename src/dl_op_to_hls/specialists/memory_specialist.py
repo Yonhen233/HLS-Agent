@@ -22,18 +22,8 @@ class MemorySpecialist(BaseSpecialist):
     """
     name = "MemorySpecialist"
     description = "Compresses run context and promotes approved memories into SQLite and RAG-backed retrieval."
-    allowed_tools = [
-        "trace.query",
-        "memory.write_short_term",
-        "memory.compress_run_context",
-        "memory.extract_memory_candidates",
-        "memory.promote_to_long_term",
-        "memory.retrieve_similar_experiences",
-        "memory.retrieve_failure_cases",
-        "memory.retrieve_optimization_rules",
-        "memory.save_skill",
-        "rag.index_artifact",
-    ]
+    from ..core.role_capabilities import ROLE_TOOLS
+    allowed_tools = list(ROLE_TOOLS['MemorySpecialist'])
 
     def can_handle(self, todo) -> bool:
         """Execute can_handle at the memory_specialist boundary.
@@ -70,7 +60,7 @@ class MemorySpecialist(BaseSpecialist):
             envelope,
             observations,
             "trace.query",
-            {"run_id": envelope.run_id, "view": "memory_context", "max_items": 12},
+            {"run_id": envelope.run_id, "view": "memory_context", "token_budget": envelope.max_context_tokens},
             force_deterministic=True,
         )
         if trace_decision["decision"] in {"mark_blocked", "mark_failed"}:
@@ -78,7 +68,7 @@ class MemorySpecialist(BaseSpecialist):
         trace_action = trace_decision.get("action") or {}
         trace_package = self._call_tool(
             trace_action.get("tool_name") or trace_action.get("tool") or "trace.query",
-            trace_action.get("arguments") or {"run_id": envelope.run_id, "view": "memory_context", "max_items": 12},
+            trace_action.get("arguments") or {"run_id": envelope.run_id, "view": "memory_context", "token_budget": envelope.max_context_tokens},
             envelope,
             tool_registry,
             permission_gate,
@@ -152,17 +142,16 @@ class MemorySpecialist(BaseSpecialist):
             observations,
         )
         if llm_summary_error is not None:
-            return self._finalize_result(
-                envelope,
-                SpecialistResult(
-                    specialist_name=self.name,
-                    todo_id=envelope.todo_id,
-                    status="failed",
-                    summary="Memory promotion stopped because the LLM experience summary failed validation.",
-                    observations=observations,
-                    errors=[llm_summary_error],
-                ),
-            )
+            # Auxiliary wording cannot erase the independently extracted record
+            # or fail an otherwise verified implementation.
+            candidates = extracted.get("candidates", [])
+            observations.append({"type": "memory_summary", "mode": "deterministic_fallback",
+                                 "error": llm_summary_error, "selected_count": len(candidates)})
+            hooks = self.runtime_context.get("hooks")
+            if hooks:
+                hooks.emit("MemorySummaryRejected", {"run_id": envelope.run_id,
+                    "todo_id": envelope.todo_id, "error_type": llm_summary_error.get("error_type"),
+                    "fallback": "source_evidence_candidates"})
         promote_args = {"run_id": envelope.run_id, "candidates": candidates}
         promote_decision = self._local_react_step(
             envelope,
@@ -223,23 +212,27 @@ class MemorySpecialist(BaseSpecialist):
             return candidates, None
 
         candidate_views = []
-        for index, candidate in enumerate(candidates[:16]):
+        from ..core.token_budget import TokenBudgetManager
+        estimator = TokenBudgetManager()
+        for index, candidate in enumerate(candidates):
             candidate_views.append(
                 {
                     "source_index": index,
-                    "kind": str(candidate.get("kind") or "")[:80],
-                    "key": str(candidate.get("key") or "")[:160],
+                    "kind": str(candidate.get("kind") or ""),
+                    "key": str(candidate.get("key") or ""),
                     "summary": str(candidate.get("summary") or "")[:600],
                     "fact": str(candidate.get("fact") or "")[:600],
                     "domain": str(candidate.get("domain") or "")[:80],
+                    "observed_methods": [{key: method[key] for key in
+                        ("method_id", "trigger", "action", "outcome", "evidence_grade") if key in method}
+                        for method in ((candidate.get("value") or {}).get("methods") or
+                                       ([(candidate.get("value") or {})["method"]] if (candidate.get("value") or {}).get("method") else []))],
                 }
             )
         evidence = {
-            "decision_ledger": trace_package.get("decision_ledger", [])[-12:],
-            "todo_history": trace_package.get("todo_history", [])[-8:],
-            "failures": trace_package.get("failures", [])[-8:],
-            "evidence": trace_package.get("evidence", [])[-8:],
+            key: trace_package.get(key, []) for key in ('decision_ledger', 'todo_history', 'failures', 'evidence')
         }
+        from ..core.prompt_projection import project_payload
         prompt_payload = {
             "run_id": envelope.run_id,
             "task_summary": {
@@ -252,11 +245,14 @@ class MemorySpecialist(BaseSpecialist):
             "rules": [
                 "Select only candidates by source_index.",
                 "Do not invent metrics or outcomes.",
-                "Return at most 8 durable design experiences.",
+                "Select complementary, durable experiences within the supplied context; no age or item-count quota.",
                 "Discard routine execution noise.",
             ],
         }
         try:
+            prompt_payload = project_payload(prompt_payload, self.runtime_context, 'memory_extraction',
+                envelope.max_context_tokens, protected=('run_id', 'task_summary', 'rules'))
+            candidate_views = prompt_payload['candidates']
             response = client.complete_json(
                 prompts.resolve_prompt(self.runtime_context, "memory_extractor"),
                 json.dumps(prompt_payload, ensure_ascii=False, default=str),
@@ -265,11 +261,12 @@ class MemorySpecialist(BaseSpecialist):
             )
             selected = response.get("selected_candidates", [])
             refined = []
+            visible_indices = {view["source_index"] for view in candidate_views}
             for item in selected:
                 if not isinstance(item, dict) or not isinstance(item.get("source_index"), int):
                     continue
                 index = item["source_index"]
-                if index < 0 or index >= len(candidates):
+                if index not in visible_indices:
                     continue
                 source = dict(candidates[index])
                 if item.get("summary"):
@@ -279,7 +276,8 @@ class MemorySpecialist(BaseSpecialist):
                 if item.get("title"):
                     source["title"] = str(item["title"])[:240]
                 source["llm_selected"] = True
-                ledger = evidence["decision_ledger"]
+                visible_evidence = prompt_payload.get('evidence', {})
+                ledger = visible_evidence.get('decision_ledger', [])
                 decision_indexes = [
                     value
                     for value in item.get("decision_indexes", [])
@@ -288,7 +286,7 @@ class MemorySpecialist(BaseSpecialist):
                 source["decision_evidence"] = {
                     "source": trace_package.get("source_path"),
                     "source_of_truth": trace_package.get("source_of_truth"),
-                    "records": [ledger[value] for value in decision_indexes[:8]],
+                    "records": [ledger[value] for value in dict.fromkeys(decision_indexes)],
                 }
                 refined.append(source)
             observations.append(
@@ -300,7 +298,12 @@ class MemorySpecialist(BaseSpecialist):
                     "selected_count": len(refined),
                 }
             )
-            return refined, None
+            selected_by_key = {candidate.get("key"): candidate for candidate in refined}
+            protected = [selected_by_key.get(candidate.get("key"), candidate) for candidate in candidates
+                         if candidate.get("kind") == "failure" or (candidate.get("kind") == "experience_card"
+                            and candidate.get("value", {}).get("verified") is True)]
+            keys = {candidate.get("key") for candidate in protected}
+            return protected + [candidate for candidate in refined if candidate.get("key") not in keys], None
         except Exception as exc:
             error = getattr(exc, "error", None)
             if error is not None and hasattr(error, "to_dict"):
@@ -344,19 +347,8 @@ class MemorySpecialist(BaseSpecialist):
             )
         arguments = dict(envelope.scoped_state.get("todo_inputs") or {})
         if assigned_tool.startswith("memory.retrieve_"):
-            arguments.setdefault(
-                "query",
-                " ".join(
-                    str(value)
-                    for value in (
-                        envelope.task_summary.get("op_type"),
-                        envelope.task_summary.get("name"),
-                        envelope.task_summary.get("objective"),
-                    )
-                    if value
-                ),
-            )
-            arguments.setdefault("top_k", 5)
+            assigned_tool = "memory.retrieve_context"
+            arguments = {"task": envelope.scoped_state.get("task") or envelope.task_summary, "defer_packing": True}
         elif assigned_tool in {"memory.compress_run_context", "memory.extract_memory_candidates"}:
             arguments.setdefault("run_id", envelope.run_id)
         decision = self._local_react_step(
@@ -407,16 +399,9 @@ class MemorySpecialist(BaseSpecialist):
             The structured value promised by the function signature.
         """
         if result.get("view") == "memory_context":
-            return {
-                "status": result.get("status"),
-                "view": result.get("view"),
-                "source_of_truth": result.get("source_of_truth"),
-                "source_path": result.get("source_path"),
-                "decision_ledger": list(result.get("decision_ledger", [])[-12:]),
-                "todo_history": list(result.get("todo_history", [])[-8:]),
-                "failures": list(result.get("failures", [])[-8:]),
-                "evidence": list(result.get("evidence", [])[-8:]),
-            }
+            from ..core.prompt_projection import project_payload
+            return project_payload(result, self.runtime_context, 'memory_trace_observation', 3000,
+                protected=('status', 'view', 'source_of_truth', 'source_path'))
         return {key: value for key, value in result.items() if key not in {"short_term", "compressed_context"}}
 
     @staticmethod

@@ -6,53 +6,17 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 from __future__ import annotations
 
 import hashlib
+import copy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..core.context_budget import input_budget
 from ..core.context_modes import ContextModeConfig
 from ..core.token_budget import TokenBudgetManager
 
 
-SPECIALIST_ALLOWED_TOOLS = {
-    "CodegenSpecialist": [
-        "llm.generate_candidate",
-        "llm.generate_hls_candidate",
-    ],
-    "VivadoSpecialist": [
-        "vivado.create_project",
-        "vivado.create_vivado_project",
-        "vivado.run_csim",
-        "vivado.run_csynth",
-        "vivado.parse_report",
-        "vivado.parse_csynth_report",
-        "vivado.parse_log",
-        "vivado.parse_vivado_log",
-    ],
-    "VerificationSpecialist": [
-        "verify.run_csim",
-        "verify_candidate.run",
-        "vivado.run_csynth",
-        "vivado.parse_report",
-    ],
-    "OptimizationSpecialist": [
-        "rag.retrieve_experience",
-        "memory.retrieve_optimization_rules",
-        "suggestion.suggest_optimization",
-    ],
-    "MemorySpecialist": [
-        "trace.query",
-        "memory.write_short_term",
-        "memory.compress_run_context",
-        "memory.extract_memory_candidates",
-        "memory.promote_to_long_term",
-        "memory.retrieve_similar_experiences",
-        "memory.retrieve_failure_cases",
-        "memory.retrieve_optimization_rules",
-        "memory.save_skill",
-        "rag.index_artifact",
-    ],
-}
+from ..core.role_capabilities import ROLE_TOOLS as SPECIALIST_ALLOWED_TOOLS
 
 
 @dataclass
@@ -124,7 +88,8 @@ class ContextBuilder:
         Returns:
             The structured value promised by the function signature.
         """
-        max_context_tokens = int(todo.context_scope.get("max_context_tokens", 3000) if todo.context_scope else 3000)
+        max_context_tokens = input_budget(client=getattr(self, "llm_client", None),
+            explicit_limit=(todo.context_scope or {}).get("max_context_tokens"))
         task = state.task
         task_summary = {
             "task_type": task.get("task_type"),
@@ -145,18 +110,22 @@ class ContextBuilder:
                 "success_requires_current_run_evidence": True,
             },
             "todo_title": todo.title,
+            "todo_description": todo.description,
             "assigned_tool": getattr(todo, "assigned_tool", None),
             "assigned_specialist": getattr(todo, "assigned_specialist", None),
-            "todo_inputs": dict(getattr(todo, "inputs", None) or {}),
+            "todo_inputs": {"context_ref": "scoped_state.todo_inputs"},
         }
         scoped_state = (
             self._full_state(state, todo, specialist_name)
             if self.mode_config.input_context_mode == "full"
             else self._scoped_state(state, todo, specialist_name)
         )
+        if "todo_inputs" not in scoped_state:
+            scoped_state["todo_inputs"] = self._todo_inputs(state, todo)
         if self.skill_registry is not None and getattr(state, "selected_skill", None):
-            skill = self.skill_registry.get(state.selected_skill)
-            guidance = skill.to_execution_guidance(specialist_name)
+            task_skill = (todo.context_scope or {}).get("task_skill") or {}
+            skill = self.skill_registry.get(task_skill.get("name", state.selected_skill), task_skill.get("version"))
+            guidance = skill.to_execution_guidance(specialist_name, (todo.inputs or {}).get("milestone"))
             if guidance:
                 scoped_state["skill_guidance"] = guidance
         artifact_refs = (
@@ -164,14 +133,14 @@ class ContextBuilder:
             if self.mode_config.input_context_mode == "full"
             else self._artifact_refs(state, specialist_name)
         )
-        memory_refs = [
-            {
-                "source": item.get("source_run_id") or item.get("source") or item.get("id"),
-                "summary": item.get("summary") or item.get("text", "")[:240],
-                "memory_type": item.get("memory_type"),
-            }
-            for item in state.retrieved_memories[:5]
-        ]
+        from ..memory.context import project
+        memory_refs = [project(item) for item in state.rag_context]
+        if scoped_state.get("rag_context"):
+            from ..memory.experience import digest
+            memory_refs = [{"id": item.get("id"), "source_run_id": item.get("source_run_id"),
+                "summary": self.token_budget_manager.truncate_text(str(item.get("summary") or item.get("text") or ""), 80),
+                "context_ref": f"scoped_state.rag_context[{index}]", "evidence_digest": digest(item.get("evidence_refs", []))}
+                for index, item in enumerate(memory_refs)]
         envelope = ContextEnvelope(
             run_id=state.run_id,
             todo_id=todo.id,
@@ -191,7 +160,12 @@ class ContextBuilder:
                 "Artifact refs are paths and metadata only; raw logs, reports, code, and trace content stay outside the envelope."
             ],
         )
+        task_skill = (todo.context_scope or {}).get("task_skill") or {}
+        if task_skill:
+            envelope.allowed_tools = [name for name in envelope.allowed_tools if name in task_skill["allowed_tools"]]
+            envelope.constraints["task_skill"] = task_skill
         if self.mode_config.input_context_mode == "scoped":
+            self._budget_memory_view(envelope, task)
             self.token_budget_manager.enforce_envelope_budget(envelope)
         else:
             envelope.constraints["token_budget"] = {
@@ -203,6 +177,65 @@ class ContextBuilder:
                 "overflow_policy": "record_without_truncation",
             }
         return envelope
+
+    def _budget_memory_view(self, envelope, task):
+        """Pack whole typed methods into the available envelope space without an item quota."""
+        from ..memory.context import select_context
+        from ..memory.experience import digest
+        scoped = envelope.scoped_state
+        in_body = bool(scoped.get("rag_context"))
+        original = scoped.get("rag_context") if in_body else envelope.retrieved_memory_refs
+        if not original or not all(item.get("evidence_grade") for item in original):
+            return
+        original = copy.deepcopy(original)
+        if in_body:
+            scoped["rag_context"] = []
+        envelope.retrieved_memory_refs = []
+        reserve = self.token_budget_manager.estimate_tokens({"token_budget": {
+            "estimated_input_tokens_before": 999999, "estimated_input_tokens": 999999,
+            "max_context_tokens": envelope.max_context_tokens, "truncated": True,
+            "truncation_steps": ["budgeted_text_compression"]}})
+        selection = {"candidates": len(original), "selected": 0, "token_budget": 0, "policy": "available_context_tokens"}
+        envelope.constraints["memory_selection"] = selection
+        budget = max(0, envelope.max_context_tokens - self.token_budget_manager.estimate_tokens(envelope.to_dict()) - reserve)
+        while True:
+            chosen, _ = select_context(task, original, budget)
+            if in_body:
+                scoped["rag_context"] = chosen
+                envelope.retrieved_memory_refs = [{"id": item.get("id"), "source_run_id": item.get("source_run_id"),
+                    "context_ref": f"scoped_state.rag_context[{index}]", "evidence_digest": digest(item.get("evidence_refs", []))}
+                    for index, item in enumerate(chosen)]
+            else:
+                envelope.retrieved_memory_refs = chosen
+            selection.update(selected=len(chosen), token_budget=budget)
+            overflow = self.token_budget_manager.estimate_tokens(envelope.to_dict()) + reserve - envelope.max_context_tokens
+            if overflow <= 0 or not chosen or budget == 0:
+                break
+            budget = max(0, budget - overflow)
+
+    def _report_view(self, report):
+        """Keep measured fields and receipt identities while raw reports stay in artifacts."""
+        from ..core.prompt_projection import report_view
+        return report_view(report)
+
+    def _todo_inputs(self, state, todo):
+        """Project repair diagnostics without repeating raw excerpts or the canonical task."""
+        values = copy.deepcopy(getattr(todo, "inputs", None) or {})
+        if isinstance(values.get("last_error"), dict):
+            from ..core.prompt_projection import error_view, source_reference
+            context = {"run_dir": self._run_dir_from_state(state)}
+            values["source_reference"] = source_reference(values, context, "todo_repair_input")
+            values["last_error"] = error_view(values["last_error"], context)
+        for key in ("task", "op_spec"):
+            if key in values:
+                values[key] = {"context_ref": "task_summary"}
+        if "last_report" in values:
+            values["last_report"] = self._report_view(values["last_report"])
+        evidence = values.get("repair_evidence")
+        if isinstance(evidence, dict):
+            values["repair_evidence"] = {key: evidence[key] for key in ("status", "diagnosis", "repair_hint", "artifact_path") if key in evidence}
+            values["repair_evidence"]["matched_lines"] = self.token_budget_manager.truncate_text(str(evidence.get("matched_lines") or ""), 200)
+        return values
 
     def _full_state(self, state, todo, specialist_name: str) -> dict[str, Any]:
         """Implement the internal _full_state helper.
@@ -254,6 +287,7 @@ class ContextBuilder:
         Returns:
             The structured value promised by the function signature.
         """
+        from ..memory.context import project
         task = state.task
         target = task.get("target", {})
         hls4ml_cfg = task.get("hls4ml", {})
@@ -264,16 +298,9 @@ class ContextBuilder:
                 "run_dir": str(self._run_dir_from_state(state)),
                 "candidate_dir": str(self._run_dir_from_state(state) + "/candidate"),
                 "previous_candidate_dir": state.hls_project_dir,
-                "rag_context": [
-                    {
-                        "source": item.get("source_run_id") or item.get("source") or item.get("id"),
-                        "summary": item.get("summary") or item.get("text", "")[:240],
-                        "text": item.get("text", "")[:400],
-                        "memory_type": item.get("memory_type"),
-                    }
-                    for item in state.retrieved_memories[:5]
-                ],
-                "todo_inputs": dict(getattr(todo, "inputs", None) or {}),
+                "rag_context": [project(item) for item in state.rag_context],
+                "experience_delivery": "The generation tool receives all budget-selected advice from the pinned runtime context independently of this envelope.",
+                "todo_inputs": self._todo_inputs(state, todo),
             }
         if specialist_name == "VivadoSpecialist":
             return {
@@ -283,7 +310,7 @@ class ContextBuilder:
                 "clock_period": target.get("clock_period"),
                 "array_partition_maximum_size": hls4ml_cfg.get("array_partition_maximum_size"),
                 "work_dir": state.vivado_work_dir,
-                "current_report": state.report,
+                "current_report": self._report_view(state.report),
             }
         if specialist_name == "VerificationSpecialist":
             return {
@@ -296,33 +323,38 @@ class ContextBuilder:
                 "part": target.get("part"),
                 "clock_period": target.get("clock_period"),
                 "candidate_contract": dict(task.get("candidate_contract") or {}),
-                "todo_inputs": dict(getattr(todo, "inputs", None) or {}),
+                "todo_inputs": self._todo_inputs(state, todo),
             }
         if specialist_name == "OptimizationSpecialist":
             return {
-                "report": state.report,
+                "report": self._report_view(state.report),
                 "objective": state.objective,
                 "selected_path": state.selected_path,
-                "rag_context": state.rag_context[:5],
+                "rag_context": state.rag_context,
                 "state_summary": {
                     "run_id": state.run_id,
                     "task": task,
                     "objective": state.objective,
                     "selected_path": state.selected_path,
-                    "report": state.report,
+                    "report": {"context_ref": "scoped_state.report"},
                     "suggestions": state.suggestions,
                 },
             }
         if specialist_name == "MemorySpecialist":
+            from ..core.prompt_projection import source_reference
+            context = {"run_dir": self._run_dir_from_state(state)}
             return {
+                "task": task,
                 "summary_ref": state.artifacts.get("summary"),
                 "suggestions_ref": state.artifacts.get("suggestions"),
                 "compressed_context_ref": state.artifacts.get("compressed_context"),
-                "report": state.report,
-                "errors": state.errors[-5:],
-                "memory_candidates": state.memory_candidates,
-                "promoted_memories": state.promoted_memories,
-                "todo_inputs": dict(getattr(todo, "inputs", None) or {}),
+                "report": self._report_view(state.report),
+                # These are execution-owned records. The specialist obtains full
+                # candidates through the run-scoped tools, never prompt echoes.
+                "errors": source_reference(state.errors, context, "memory_errors"),
+                "memory_candidates": source_reference(state.memory_candidates, context, "memory_candidates"),
+                "promoted_memories": source_reference(state.promoted_memories, context, "promoted_memories"),
+                "todo_inputs": self._todo_inputs(state, todo),
             }
         return {"task": task}
 

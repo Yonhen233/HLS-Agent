@@ -22,16 +22,8 @@ class VivadoSpecialist(BaseSpecialist):
     """
     name = "VivadoSpecialist"
     description = "Handles Vivado HLS project creation, csim/csynth, report parsing, and log summaries."
-    allowed_tools = [
-        "vivado.create_project",
-        "vivado.create_vivado_project",
-        "vivado.run_csim",
-        "vivado.run_csynth",
-        "vivado.parse_report",
-        "vivado.parse_csynth_report",
-        "vivado.parse_log",
-        "vivado.parse_vivado_log",
-    ]
+    from ..core.role_capabilities import ROLE_TOOLS
+    allowed_tools = list(ROLE_TOOLS['VivadoSpecialist'])
 
     def can_handle(self, todo) -> bool:
         """Execute can_handle at the vivado_specialist boundary.

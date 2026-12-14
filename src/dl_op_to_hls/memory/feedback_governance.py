@@ -86,8 +86,8 @@ class FeedbackGovernor:
             )
             connection.commit()
         candidate_id = int(cursor.lastrowid)
-        if status == "pending" and evidence.get("run_verified") is True and evidence.get("run_id"):
-            return self.review(candidate_id, "approve", reviewer="policy:auto")
+        # Presence in a verified run is an observation, not evidence of causal
+        # benefit. Only an explicit review may apply a reputation update.
         return {"candidate_id": candidate_id, "status": status, "risk_flags": flags, "applied": False}
 
     def review(self, candidate_id: int, decision: str, *, reviewer: str) -> dict[str, Any]:

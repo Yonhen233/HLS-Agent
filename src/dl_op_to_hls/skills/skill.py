@@ -45,6 +45,7 @@ class Skill:
     pitfalls: list[str] = field(default_factory=list)
     verification_guidance: list[str] = field(default_factory=list)
     examples: list[dict[str, Any]] = field(default_factory=list)
+    role_playbooks: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any], source: str = "extracted_from_legacy_workflow") -> "Skill":
@@ -61,6 +62,7 @@ class Skill:
         """
         return cls(
             name=str(payload["name"]),
+            role_playbooks=dict(payload.get("role_playbooks", {})),
             description=str(payload.get("description", "")),
             intent=str(payload.get("intent", payload["name"])),
             trigger=dict(payload.get("trigger", {})),
@@ -79,7 +81,7 @@ class Skill:
             context_policy=dict(
                 payload.get(
                     "context_policy",
-                    {"max_context_tokens": 3000, "max_memory_items": 5, "artifact_mode": "references_only"},
+                    {"max_context_tokens": 131072, "artifact_mode": "references_only"},
                 )
             ),
             budget_policy=dict(payload.get("budget_policy", {"max_steps": 24, "max_repair_attempts": 2})),
@@ -160,10 +162,16 @@ class Skill:
         summary["disclosure_level"] = "catalog"
         return summary
 
-    def to_execution_guidance(self, specialist_name: str) -> dict[str, Any]:
+    def to_execution_guidance(self, specialist_name: str, milestone: str | None = None) -> dict[str, Any]:
         """Project the selected playbook without exposing other specialists' tools."""
         if self.status != "approved" or specialist_name not in self.allowed_specialists:
             return {}
+        roles = self.role_playbooks.get(specialist_name)
+        if roles:
+            key = milestone or "default"
+            return {"name": self.name, "version": self.version, "role": specialist_name,
+                    "milestone": key, "procedure": [roles.get(key, roles["default"])],
+                    "verification_guidance": list(self.verification_guidance[:2])}
         return {
             "name": self.name,
             "version": self.version,

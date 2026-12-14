@@ -219,7 +219,7 @@ class TodoManager:
         return {
             "include": ["run_id", "task_summary", "relevant_artifacts", "retrieved_memory_refs"],
             "exclude": ["raw_logs", "full_trace", "all_memories", "full_hls_code", "raw_report"],
-            "max_context_tokens": 3000,
+            "max_context_tokens": 131072,
         }
 
     def create_from_plan(self, run_id: str, plan: list[str], task: dict) -> TodoList:
@@ -295,6 +295,12 @@ class TodoManager:
         Returns:
             The structured value promised by the function signature.
         """
+        if dep.inputs.get('binding'):
+            result = (dep.outputs or {}).get('assignment_result', {})
+            if dep.inputs.get('plan_milestone_id'):
+                from ..core.project_milestones import completion_basis
+                return completion_basis(result) is not None
+            return result.get('goal_evidence_met') is True
         if dep.status == "completed":
             return True
         if dep.status == "completed_with_warning":

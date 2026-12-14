@@ -11,7 +11,7 @@ from ..core.termination import terminal_outcome
 from ..core.trace import TraceReader
 
 
-VERIFIED_MODES = {"golden_testbench", "reference_compare"}
+VERIFIED_MODES = {"golden_testbench", "reference_compare", "hls4ml_reference_compare"}
 
 
 def is_functionally_verified(verification: dict[str, Any] | None) -> bool:

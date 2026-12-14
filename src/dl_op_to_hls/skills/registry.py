@@ -188,7 +188,8 @@ class SkillRegistry:
         """
         candidates: list[tuple[int, Skill]] = []
         for skill in self._skills.values():
-            if skill.status != "approved" or skill.name == "unsupported_boundary_flow" or "safety_only" in skill.tags:
+            if (skill.status != "approved" or skill.name == "unsupported_boundary_flow"
+                    or {"safety_only", "experience_guidance"}.intersection(skill.tags)):
                 continue
             score = self._match_score(skill, task)
             if score > 0:

@@ -15,6 +15,7 @@ from typing import Any
 from ..db.database import Database
 from .context_pack import ContextBlock, ContextPack
 from .trace import stable_hash
+from .process_control import current_cancellation
 
 
 SESSION_STATUSES = {
@@ -52,6 +53,8 @@ class CancellationToken:
         """
         self.manager = manager
         self.session_id = session_id
+        self.parent = current_cancellation()
+        self._cancelled = threading.Event()
 
     @property
     def cancelled(self) -> bool:
@@ -62,7 +65,9 @@ class CancellationToken:
         Returns:
             The structured value promised by the function signature.
         """
-        return bool(self.session_id and self.manager.pause_requested(self.session_id))
+        if (self.parent and self.parent.cancelled) or (self.session_id and self.manager.pause_requested(self.session_id)):
+            self._cancelled.set()
+        return self._cancelled.is_set()
 
     @property
     def reason(self) -> str:
@@ -73,6 +78,8 @@ class CancellationToken:
         Returns:
             The structured value promised by the function signature.
         """
+        if self.parent and self.parent.cancelled:
+            return self.parent.reason
         if not self.session_id:
             return ""
         return str(self.manager.get(self.session_id).get("interrupt_reason") or "User requested interruption")
@@ -463,7 +470,7 @@ class SessionManager:
             existing = connection.execute(
                 """SELECT * FROM agent_session_approvals
                    WHERE session_id=? AND tool_name=? AND args_hash=? AND status='pending'
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id, tool_name, args_hash),
             ).fetchone()
             if existing:
@@ -598,7 +605,7 @@ class SessionManager:
             approval = connection.execute(
                 """SELECT * FROM agent_session_approvals
                    WHERE session_id=? AND tool_name=? AND args_hash=?
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id, tool_name, args_hash),
             ).fetchone()
             if not approval:
@@ -652,7 +659,7 @@ class SessionManager:
             approval = connection.execute(
                 """SELECT * FROM agent_session_approvals
                    WHERE session_id=? AND tool_name=? AND args_hash=? AND status='approved'
-                   ORDER BY created_at DESC LIMIT 1""",
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (session_id, tool_name, args_hash),
             ).fetchone()
             if not approval or datetime.fromisoformat(str(approval["expires_at"])) <= datetime.now(timezone.utc):

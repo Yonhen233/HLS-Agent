@@ -6,6 +6,7 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 from __future__ import annotations
 
 import os
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -243,6 +244,18 @@ def _real_verify(candidate_dir: Path, report_dir: Path, arguments: dict[str, Any
         )
 
     work_dir = Path(arguments.get("work_dir") or report_dir / f"{candidate_dir.name}_verify_vivado")
+    independent_reference = None
+    canonical_input = Path(context.get("run_dir") or report_dir.parent) / "input.json"
+    if canonical_input.is_file():
+        from ..core.independent_oracle import SUPPORTED, stage_reference
+        task = json.loads(canonical_input.read_text(encoding="utf-8"))
+        if task.get("op_type") in SUPPORTED:
+            try:
+                staged = report_dir / f"{candidate_dir.name}_independent_sources"
+                independent_reference = stage_reference(task, candidate_dir, staged)
+                candidate_dir = staged
+            except (ValueError, KeyError, OSError) as exc:
+                return _candidate_failed("Independent reference preparation failed: " + str(exc))
     create_result = adapter.create_project(
         {
             "hls_project_dir": str(candidate_dir),
@@ -292,6 +305,10 @@ def _real_verify(candidate_dir: Path, report_dir: Path, arguments: dict[str, Any
         artifact_path=synth_result.get("report_path"),
     )
     repair_evidence = collect_repair_evidence(synth_result, create_result, {"work_dir": str(work_dir)})
+    if independent_reference and repair_evidence.get("diagnosis") == "functional_verification_error":
+        repair_evidence.update(diagnosis="independent_reference_mismatch", phase="csim",
+            independent_reference=independent_reference,
+            repair_hint="The independently generated integer oracle disagreed with the implementation. Inspect the differing vectors and intermediate cast/overflow stages; preserve the CURRENT numerical contract and revalidate the revised sources.")
     if synth_result.get("status") != "success":
         error = synth_result.get("error") or build_error(
             "VerificationFailedError",
@@ -334,6 +351,7 @@ def _real_verify(candidate_dir: Path, report_dir: Path, arguments: dict[str, Any
     return {
         "status": "verified",
         "mode": "real",
+        "independent_reference": independent_reference,
         "csim": {"status": "passed_via_vivado_tcl", "log_path": synth_result.get("log_path")},
         "csynth": {"status": "passed", "report_path": report_path},
         "report": parsed_report,

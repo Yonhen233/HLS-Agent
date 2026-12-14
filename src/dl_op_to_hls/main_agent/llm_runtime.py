@@ -6,10 +6,13 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from contextlib import nullcontext
+from ..core.project_lease import project_lease
 from pathlib import Path
 from typing import Any
 
-from ..core.budgets import RunBudget
+from ..core.budgets import RunBudget, BudgetExceededError
 from ..core.errors import AgentRuntimeError, build_error
 from ..llm.actions import MAIN_AGENT_ACTIONS, build_layered_tool_view
 from ..llm.client import LLMClient
@@ -26,6 +29,11 @@ from .runtime import PlanExecuteReactRuntime, _normalize_task
 from .state import AgentState
 from .status import build_failure_diagnosis
 from .todo import TodoList
+from .project_coordinator import ProjectCoordinator, applies as coordinated_project
+from ..specialists.project_assignment import POLICY as PROJECT_POLICY
+from .replanning import prepare_replan
+from ..skills.task_scope import bind_task_skill
+from ..skills.applicability import runtime_task
 
 
 class LLMFirstRuntime(PlanExecuteReactRuntime):
@@ -61,6 +69,7 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         self.guard = LLMGuard()
         self.skill_registry = SkillRegistry(agent.config.workspace_root / "skills")
         self.context_builder.skill_registry = self.skill_registry
+        self.context_builder.llm_client = self.llm_client
         self.skill_policy = SkillPolicy()
         self.skill_prompt_builder = SkillPromptContextBuilder()
         self.skill_expander = SkillExpander()
@@ -98,25 +107,29 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             "RunStarted",
             {"run_id": state.run_id, "session_id": self.session_id, "message": f"Starting LLM-first run for {state.task.get('name')}"},
         )
-        try:
-            self._ensure_llm_enabled()
-            state = self.retrieve_initial_memory(state)
-            state = self.build_skill_context(state)
-            state = self.plan_todos(state)
-            self._create_session_checkpoint(state, "llm_plan_accepted")
-            state = self.execute_todos(state)
-            if state.status != "interrupted":
-                state = self.finalize(state)
-        except AgentRuntimeError as exc:
-            state.errors.append(exc.error.to_dict())
-            state.status = "failed"
-        except Exception as exc:  # pragma: no cover - defensive
-            state.errors.append(
-                build_error("InvalidTaskError", str(exc), recoverable=True, source="llm_runtime.run").to_dict()
-            )
-            state.status = "failed"
-        finally:
-            self._close_run(state, hooks, resumed=False)
+        lease = project_lease(self.context["run_dir"]) if self.context.get("project_coordination") else nullcontext()
+        with lease:
+            try:
+                self._ensure_llm_enabled()
+                state = self.retrieve_initial_memory(state)
+                state = self.build_skill_context(state)
+                state = self.plan_todos(state)
+                self._create_session_checkpoint(state, "llm_plan_accepted")
+                state = self.execute_todos(state)
+                if state.status != "interrupted":
+                    state = self.finalize(state)
+            except (KeyboardInterrupt, InterruptedError) as exc:
+                self._stop_run(state, str(exc) or "User interrupted with Ctrl+C")
+            except AgentRuntimeError as exc:
+                state.errors.append(exc.error.to_dict())
+                state.status = "failed"
+            except Exception as exc:  # pragma: no cover - defensive
+                state.errors.append(
+                    build_error("InvalidTaskError", str(exc), recoverable=True, source="llm_runtime.run").to_dict()
+                )
+                state.status = "failed"
+            finally:
+                self._close_run(state, hooks, resumed=False)
         return state
 
     def resume(self, session_id: str) -> AgentState:
@@ -130,6 +143,15 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         Returns:
             The structured value promised by the function signature.
         """
+        checkpoint = self.agent.session_manager.load_active_checkpoint(session_id)
+        saved = checkpoint["state"]
+        if (saved.get("telemetry") or {}).get("project_coordination"):
+            with project_lease(saved["artifacts"]["run_dir"]):
+                return self._resume_session(session_id)
+        return self._resume_session(session_id)
+
+    def _resume_session(self, session_id):
+        """Restore the active checkpoint under the project's controller lease."""
         self.session_id = session_id
         session = self.agent.session_manager.get(session_id)
         if (session.get("metadata") or {}).get("replan_required"):
@@ -138,6 +160,13 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             raise ValueError("Completed session must be rolled back before it can be resumed")
         checkpoint = self.agent.session_manager.load_active_checkpoint(session_id)
         state = AgentState.from_dict(checkpoint["state"])
+        if coordinated_project(state.task):
+            board = state.telemetry.get("project_coordination")
+            if not board or board.get("policy") != PROJECT_POLICY:
+                raise ValueError("Resume this historical project with its original release")
+            if (board.get("stage") == "closed" or checkpoint.get("reason") == "run_finished"
+                    or (Path(state.artifacts["run_dir"]) / "project_handoff.json").exists()):
+                raise ValueError("Terminal project or owner handoff cannot resume")
         state.session_id = session_id
         run_id = str(checkpoint.get("run_id") or state.run_id)
         self.context = self.agent.create_run_context(run_id, session_id)
@@ -145,6 +174,15 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         self._record_context_modes()
         if state.release_manifest:
             self.context["release_manifest"] = dict(state.release_manifest)
+        if coordinated_project(state.task):
+            self.context["project_coordination"] = True
+            self.context["evidence_receipts"] = list(state.evidence_receipts)
+        self.context["memory_context"] = list(state.rag_context)
+        if state.telemetry.get("memory_incident"):
+            self.context["memory_incident"] = dict(state.telemetry["memory_incident"])
+        self.context["evolution_guidance"] = [
+            item for item in state.rag_context if item.get("memory_type") == "evaluated_experience"
+        ]
         self._initialize_governance(state)
         self._restore_run_budget(checkpoint)
         self.llm_client.set_context(self.context)
@@ -182,6 +220,8 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             state = self.execute_todos(state)
             if state.status != "interrupted":
                 state = self.finalize(state)
+        except (KeyboardInterrupt, InterruptedError) as exc:
+            self._stop_run(state, str(exc) or "User interrupted with Ctrl+C")
         except AgentRuntimeError as exc:
             state.errors.append(exc.error.to_dict())
             state.status = "failed"
@@ -208,30 +248,78 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             budget_path = self.context["run_dir"] / "run_budget.json"
             if budget_path.exists():
                 budget_payload = json.loads(budget_path.read_text(encoding="utf-8"))
-        if not budget_payload:
-            trace_path = self.context["run_dir"] / "trace.jsonl"
-            events = []
-            if trace_path.exists():
-                for line in trace_path.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        try:
-                            events.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-            current = self.context["run_budget"].to_dict()
-            usage_events = [item for item in events if item.get("event") == "LLMUsageRecorded"]
-            budget_payload = {
-                **current,
-                "llm_calls": sum(1 for item in events if item.get("event") == "LLMCallStarted"),
-                "tool_calls": sum(
-                    1
-                    for item in events
-                    if item.get("event") == "PreToolUse" and int(item.get("attempt") or 1) == 1
-                ),
-                "input_tokens": sum(int(item.get("input_tokens") or 0) for item in usage_events),
-                "output_tokens": sum(int(item.get("output_tokens") or 0) for item in usage_events),
-                "cache_hits": sum(1 for item in events if item.get("event") == "ToolCacheHit"),
-            }
+        # A provider response can precede the next durable Todo checkpoint.
+        # Reconcile newer Trace usage even when a checkpoint budget exists.
+        trace_path = self.context["run_dir"] / "trace.jsonl"
+        events = []
+        if trace_path.exists():
+            for line in trace_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    try:
+                        events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        budget_payload = {**self.context["run_budget"].to_dict(), **budget_payload}
+        usage_events = [item for item in events if item.get("event") == "LLMUsageRecorded"
+                        and item.get('token_source') != 'estimated'
+                        and item.get('reservation_settled', True)]
+        request_calls = {item['call_id'] for item in events
+                         if item.get('event') == 'LLMRequestStarted' and item.get('call_id')}
+        observed = {
+            "llm_calls": len(request_calls) if request_calls else sum(item.get("event") == "LLMCallStarted" for item in events),
+            "tool_calls": sum(item.get("event") == "PreToolUse" and int(item.get("attempt") or 1) == 1 for item in events),
+            "input_tokens": sum(int(item.get("input_tokens") or 0) for item in usage_events),
+            "output_tokens": sum(int(item.get("output_tokens") or 0) for item in usage_events),
+            "cache_hits": sum(item.get("event") == "ToolCacheHit" for item in events),
+        }
+        for key, value in observed.items():
+            budget_payload[key] = max(int(budget_payload.get(key) or 0), value)
+        # Keep unresolved sent requests encumbered, including attempts newer
+        # than the checkpoint. Only verified usage or an unsent release clears
+        # a reservation; a timeout must not silently restore spending capacity.
+        reservations = dict(budget_payload.get('llm_reservations') or {})
+        work = dict(budget_payload.get('work_reservations') or {})
+        quotes = dict(budget_payload.get('stage_quotes') or {})
+        for event in events:
+            request_id = event.get('request_id')
+            if event.get('event') in {'RecoveryWorkReserved', 'RecoveryWorkBound'}:
+                work[event['reservation']['id']] = event['reservation']
+            elif event.get('event') == 'RecoveryWorkReleased':
+                work.pop(event['reservation_id'], None)
+            elif event.get('event') == 'LLMBudgetReserved' and request_id:
+                reservations[request_id] = event['reservation']
+                held = event['reservation'].get('consumed_work')
+                if held:
+                    remaining = event['reservation'].get('remaining_work')
+                    if remaining:
+                        work[held['id']] = dict(remaining)
+                    else:
+                        work.pop(held['id'], None)
+                stage = event['reservation'].get('stage') or event.get('stage')
+                if stage:
+                    quote = quotes.setdefault(stage, {'input_estimate': 0, 'output_limit': 0})
+                    for field in quote:
+                        quote[field] = max(quote[field], event['reservation'].get(field) or 0)
+            elif request_id and (event.get('event') == 'LLMBudgetReleased' or
+                  event.get('event') == 'LLMUsageRecorded' and event.get('reservation_settled')):
+                pending = reservations.pop(request_id, None)
+                if pending and event.get('event') == 'LLMBudgetReleased' and pending.get('consumed_work'):
+                    held = pending['consumed_work']
+                    current = work.get(held['id'])
+                    work[held['id']] = {**held,
+                        'tokens':held['tokens'] + (current or {}).get('tokens',0),
+                        'llm_calls':held['llm_calls'] + (current or {}).get('llm_calls',0)}
+                    if 'slots' in held:
+                        work[held['id']]['slots'] = deepcopy((current or {}).get('slots', []) + held['slots'])
+                if event.get('event') == 'LLMUsageRecorded' and event.get('stage'):
+                    quote = quotes.setdefault(event['stage'], {'input_estimate': 0, 'output_limit': 0})
+                    quote['input_estimate'] = max(quote['input_estimate'], int(event.get('input_tokens') or 0))
+                    quote['output_limit'] = max(quote['output_limit'], int(event.get('output_tokens') or 0))
+        budget_payload['llm_reservations'] = reservations
+        budget_payload['work_reservations'] = work
+        budget_payload['stage_quotes'] = quotes
+        budget_payload['global_admission_denied'] = bool(budget_payload.get('global_admission_denied') or
+            any(e.get('event') == 'BudgetExceeded' and e.get('budget_type') in {'llm', 'tokens'} for e in events))
         self.context["run_budget"] = RunBudget.from_dict(budget_payload)
 
     def _ensure_llm_enabled(self) -> None:
@@ -288,8 +376,12 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             state.artifacts["trace"] = str(trace_path)
         budget = self.context.get("run_budget")
         if budget is not None:
+            if state.status != 'interrupted':
+                for reservation_id in list(budget.to_dict()['work_reservations']):
+                    self._release_recovery_work(state, reservation_id, 'run_terminal')
             budget_path = self.context["artifact_manager"].write_json("run_budget.json", budget.to_dict(), "run_budget")
             state.artifacts["run_budget"] = str(budget_path)
+        self._record_memory_outcome(state)
         state_path = self.context["artifact_manager"].write_json("state.json", state.to_dict(), "state")
         state.artifacts["state"] = str(state_path)
         Path(state_path).write_text(json.dumps(state.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
@@ -305,12 +397,14 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             compacted = self.agent.session_manager.compact_messages(self.session_id)
             memory_identity = dict(self.context.get("memory_identity") or {})
             memory_identity["namespace"] = "user"
-            self.context["memory_manager"].remember_conversation(
-                summary=(compacted.get("summary") or f"Run {state.run_id} completed with status {state.status}."),
-                identity=memory_identity,
-                key=f"conversation.{self.session_id}.{state.run_id}",
-                preferences={"objective": state.objective, "selected_path": state.selected_path},
-            )
+            from ..core.memory_access import memory_disabled
+            if not self.context.get("project_coordination") and not memory_disabled(self.context):
+                self.context["memory_manager"].remember_conversation(
+                    summary=(compacted.get("summary") or f"Run {state.run_id} completed with status {state.status}."),
+                    identity=memory_identity,
+                    key=f"conversation.{self.session_id}.{state.run_id}",
+                    preferences={"objective": state.objective, "selected_path": state.selected_path},
+                )
         hooks.emit(
             "RunFinished",
             {"run_id": state.run_id, "session_id": self.session_id, "status": state.status, "resumed": resumed},
@@ -345,6 +439,17 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         state = AgentState(run_id=run_id, task=task, session_id=self.session_id, objective=task.get("objective"))
         state.release_manifest = dict(self.context.get("release_manifest") or {})
         state.telemetry = {"format": "otlp-jsonl", "path": str(self.context["run_dir"] / "otel_spans.jsonl")}
+        if coordinated_project(task):
+            self.skill_registry.load_all()
+            if self.skill_registry.get("project_optimization_flow").intent != "continuous_todoplan_project":
+                raise ValueError('Contract project requires the continuing TodoPlan workflow; implicit legacy fallback is forbidden')
+        from ..core.role_capabilities import WORKFLOW_ADAPTERS
+        state.telemetry['workflow_adapter'] = WORKFLOW_ADAPTERS['contract_project' if coordinated_project(task) else 'legacy_task_family']
+        if coordinated_project(task) and self.skill_registry.get("project_optimization_flow").intent == "continuous_todoplan_project":
+            self.context["project_coordination"] = True
+            self.specialist_router = self._build_router()
+            state.telemetry["project_coordination"] = {"policy": dict(PROJECT_POLICY), "stage": "decide",
+                "review_due": "initial_plan", "round": 0, "results": [], "milestone_dag": True}
         state.artifacts["run_dir"] = str(self.context["run_dir"])
         state.artifacts["telemetry"] = state.telemetry["path"]
         self._initialize_governance(state)
@@ -363,6 +468,20 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             },
         )
         return state
+
+    def execute_todos(self, state):
+        """Dispatch contract projects through the continuing TodoPlan coordinator."""
+        if self.context.get("project_coordination"):
+            return ProjectCoordinator(self, state).run()
+        return super().execute_todos(state)
+
+    def retrieve_initial_memory(self, state):
+        """Retrieve permitted experience before the first plan."""
+        if self.context.get("project_coordination"):
+            coordinator = ProjectCoordinator(self, state)
+            coordinator.aux_memory('initial_recall', lambda: coordinator.recall('planning'))
+            return state
+        return super().retrieve_initial_memory(state)
 
     def _apply_generation_policy(self, task: dict[str, Any]) -> dict[str, Any]:
         """Make the configured operator path explicit before skill selection."""
@@ -437,6 +556,7 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         retired_prefixes = ("hls4ml.", "fallback.", "graph_rewrite.")
 
         def allowed(name: str) -> bool:
+            """Check whether a proposed tool exists and is allowed by the active skill."""
             return not str(name).startswith(retired_prefixes)
 
         view = dict(layered_tool_view)
@@ -465,6 +585,7 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         tools = {str(item.get("assigned_tool") or "") for item in todos}
 
         def add(title: str, tool: str, dependencies: list[str], description: str) -> None:
+            """Append a missing required stage with explicit dependencies and ownership."""
             if tool in tools:
                 return
             todos.append({
@@ -580,6 +701,10 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         """
         self.skill_registry.load_all()
         skill_context = self.skill_prompt_builder.build(state.task, self.skill_registry, top_k=5)
+        if self.context.get("project_coordination"):
+            playbook = self.skill_registry.get("project_optimization_flow")
+            skill_context = {"available_skills": [playbook.to_catalog_summary()],
+                             "selection_notes": ["TodoPlan owns global decisions. Only Codegen and Verification are delegated; Goal Feedback and Memory run at project lifecycle boundaries."]}
         state.artifacts["skill_context"] = str(
             self.context["artifact_manager"].write_json("skill_context.json", skill_context, "summary")
         )
@@ -635,6 +760,37 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
                 "CapabilityGateBlocked",
                 {"run_id": state.run_id, "reason": reason, "report": report_result.get("path")},
             )
+            return state
+
+        if self.context.get("project_coordination"):
+            # The project has one continuing planner, not an initial DAG planner
+            # followed by a second decision protocol. Todo rows are display/adapters.
+            self.selected_skill = self.skill_registry.get("project_optimization_flow")
+            state.selected_skill = self.selected_skill.name
+            state.skill_usage_mode = "adapted"
+            if self.todo_manager.todo_list is None:
+                self.todo_manager.todo_list = TodoList(run_id=state.run_id, items=[])
+            state.todos = self.todo_manager.todo_list.items
+            skill = self.selected_skill
+            self.context['run_budget'].tighten(max_llm_calls=skill.budget_policy.get('max_llm_calls'),
+                max_tool_calls=skill.budget_policy.get('max_tool_calls'), max_total_tokens=skill.budget_policy.get('max_tokens'))
+            self.context['scheduler'].apply_limits(max_workers=skill.concurrency_policy.get('max_parallel_tools'),
+                max_parallel_llm_calls=skill.concurrency_policy.get('max_parallel_llm_calls'))
+            state.artifacts['skill_invocation'] = str(self.context['artifact_manager'].write_json(
+                'skill_invocation.json', {'skill': skill.name, 'version': skill.version,
+                    'usage_mode': state.skill_usage_mode, 'allowed_tools': skill.allowed_tools,
+                    'allowed_specialists': skill.allowed_specialists, 'context_policy': skill.context_policy,
+                    'budget_policy': skill.budget_policy, 'concurrency_policy': skill.concurrency_policy}, 'skill_invocation'))
+            coordinator = ProjectCoordinator(self, state)
+            if not coordinator.board.get('task_validated'):
+                todo = self.todo_manager.append_item(title='Validate owner task', description='Runtime schema gate',
+                    priority=1, assigned_tool='task.validate_schema', inputs={})
+                coordinator.validate_task(todo)
+                coordinator.board['task_validated'] = True
+                state.todos = self.todo_manager.todo_list.items
+                coordinator.checkpoint('owner_task_validated')
+            state.plan_coverage = {'status': 'runtime_acceptance_invariant', 'covered_requirements': [],
+                                   'note': 'Independent same-revision acceptance is checked at finish; plans are not proof.'}
             return state
 
         layered_tool_view = build_layered_tool_view(self.agent.registry, self.specialist_router)
@@ -1006,8 +1162,8 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         support = first_by_tool("hls4ml.check_support", "hls4ml.check_hls4ml_support")
         graph = first_by_tool("graph_rewrite.rewrite")
         fallback = first_by_tool("fallback.generate_operator_hls")
-        candidate = first_by_tool("llm.generate_candidate", "llm.generate_hls_candidate")
-        verify = first_by_tool("verify_candidate.run", "verify.run_csim")
+        candidate = first_by_tool("llm.generate_candidate", "llm.generate_hls_candidate", "project.optimize")
+        verify = first_by_tool("verify_candidate.run", "verify.run_csim", "project.accept")
         config = first_by_tool("hls4ml.generate_config", "hls4ml.generate_hls4ml_config")
         convert = first_by_tool("hls4ml.convert", "hls4ml.convert_with_hls4ml")
         prepare_existing = first_by_tool("task.prepare_existing_project")
@@ -1019,6 +1175,10 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         summary = first_by_tool("summary.write_summary")
         memory = first_by_tool("memory.promote_to_long_term")
 
+        # Coverage repair may append validation after implementation. Its input
+        # is the original task, never a downstream build result; remove that
+        # synthetic backward edge before resolving the remaining DAG.
+        replace(validate, [])
         require(inspect, validate)
         require(support, inspect or validate)
         require(graph, support)
@@ -1085,6 +1245,200 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         for item in todo_list.items:
             visit(item, set())
 
+    def _reserve_recovery_work(self, state):
+        budget = self.context['run_budget']
+        current = state.telemetry.get('recovery_work_id')
+        if current in budget.to_dict()['work_reservations']:
+            return current
+        allowed = getattr(self.selected_skill, 'allowed_tools', None)
+        stages = sorted({s.recovery_stage for s in self.agent.registry.list_tools()
+                         if s.recovery_stage and (allowed is None or s.name in allowed)})
+        for stage in stages:
+            reservation_id = f"recovery:{state.current_todo_id}:{state.telemetry.get('replan_attempts', 0)}:{stage}"
+            try:
+                if getattr(state, 'task', {}).get('task_type') == 'hls_project':
+                    reservation = budget.reserve_recovery_cycle(reservation_id, stage=stage)
+                else:
+                    reservation = budget.reserve_recovery_work(reservation_id, stage=stage)
+            except BudgetExceededError as exc:
+                emit_llm_event(self.context, 'RecoveryAdmissionDenied', {'run_id': state.run_id,
+                    'todo_id': state.current_todo_id, 'stage': stage, 'reason': str(exc), 'budget': budget.to_dict()})
+                self._create_session_checkpoint(state, 'recovery_not_funded')
+                raise
+            if reservation:
+                state.telemetry['recovery_work_id'] = reservation_id
+                emit_llm_event(self.context, 'RecoveryWorkReserved', {'run_id': state.run_id, 'reservation': reservation})
+                self._create_session_checkpoint(state, 'recovery_work_reserved')
+                return reservation_id
+        # No prior execution quote: do not invent a task-specific threshold.
+        return None
+
+    def _release_recovery_work(self, state, reservation_id, reason):
+        if reservation_id and self.context['run_budget'].release_recovery_work(reservation_id):
+            emit_llm_event(self.context, 'RecoveryWorkReleased', {'run_id': state.run_id,
+                'reservation_id': reservation_id, 'reason': reason})
+
+    def replan_remaining(self, state: AgentState, reason: str, *, recovery_intent: list[dict] | None = None) -> dict[str, Any]:
+        memory = self._project_experiment_memory(state)
+        if memory.get('handoff'):
+            return {'status':'blocked', 'action':{'type':'request_replan'},
+                    'observation':{'summary':'Owner review required; automatic Replan cannot reset a project experiment handoff.',
+                                   'handoff':memory['handoff']}}
+        if self.context.get("project_coordination"):
+            board = state.telemetry["project_coordination"]
+            if board["stage"] == "closed":
+                return {"status": "blocked", "reason": "Project control is terminal"}
+            board["review_due"] = "requested_strategy_review"
+            board["strategy_review_reason"] = str(reason)[:1200]
+            self._create_session_checkpoint(state, "strategy_review_requested")
+            return {"status": "pending", "owner": "TodoPlan"}
+        try:
+            reservation_id = self._reserve_recovery_work(state)
+        except BudgetExceededError as exc:
+            return {'status': 'blocked', 'action': {'type': 'request_replan'}, 'observation': {'summary': str(exc)}}
+        result = None
+        try:
+            with self.context['run_budget'].recovery_control_scope(reservation_id):
+                result = self._replan_remaining(state, reason, recovery_intent=recovery_intent, reservation_id=reservation_id)
+            return result
+        finally:
+            # Interrupted planning retains the hold in its checkpoint. A normal
+            # rejected proposal releases earmarked, unspent execution funds.
+            if result and result['status'] != 'replanned':
+                self._release_recovery_work(state, reservation_id, 'replan_not_committed')
+
+    def _replan_remaining(self, state: AgentState, reason: str, *, recovery_intent=None, reservation_id=None) -> dict[str, Any]:
+        """Correct at most one invalid proposal, charging each to the existing budget."""
+        from ..llm.schemas import TODO_PLAN_SCHEMA
+        from ..llm.plan_contract import constrained_plan_schema
+        from .replanning import validate_mutation_dependencies
+        attempts = int(state.telemetry.get("replan_attempts", 0))
+        limit = int((getattr(self.selected_skill, "budget_policy", {}) or {}).get("max_replans", 3))
+        if attempts >= limit:
+            return {"status": "blocked", "action": {"type": "request_replan"},
+                    "observation": {"summary": "Explicit replanning budget exhausted"}}
+        payload = {"task": state.task, "goal_contract": state.goal_contract,
+                   "selected_skill": state.selected_skill, "reason": reason,
+                   "completed_dependency_ids": [t.id for t in state.todos if t.status == "completed"],
+                   "excluded_dependency_ids": [t.id for t in state.todos if t.status != "completed"],
+                   "run_budget": self.context["run_budget"].to_dict(),
+                   "tasks": [{"id": t.id, "title": t.title, "status": t.status,
+                              "assigned_tool": t.assigned_tool, "error": t.error}
+                             for t in state.todos if t.status != "cancelled"],
+                   "available_actions": self._reflection_actions(),
+                   "report": state.report, "verification": state.verification,
+                   "instructions": ["Return a TodoPlan replacing only unfinished work.",
+                       "Keep selected_skill unchanged; use skill_usage adapted.",
+                       "Dependencies may name replacement titles or completed task IDs.",
+                       "Never depend on an excluded old task ID. Replace its unfinished work with new nodes and dependencies between their titles.",
+                       "Describe the changed strategy in each replacement task description; do not merely restart the failed strategy.",
+                       "Preserve the user goal, numerical semantics and all acceptance criteria.",
+                       "Every code mutation must lead to fresh independent verification, then synthesis."]}
+        from ..core.prompt_projection import project_payload, source_reference
+        if recovery_intent:
+            payload["recovery_intent"] = project_payload(
+                {"proposals": recovery_intent,
+                 "instruction": "Advisory hypotheses only, not executable tasks or verified facts. Translate into available DAG entrypoints and preserve fresh independent acceptance."},
+                self.context, "reflection_recovery_intent", 1800, protected=("instruction",))
+        if state.task.get('task_type') == 'hls_project':
+            payload['candidate'] = self._project_candidate_snapshot(state)
+            payload['tasks'] = [{"id":t.id,"title":t.title,"status":t.status,"assigned_tool":t.assigned_tool,
+                "error":{k:(t.error or {}).get(k) for k in ('error_type','message')}}
+                for t in state.todos if t.status != 'cancelled']
+            payload['instructions'].append('Use candidate.requirements to identify exact failed/unverified constraints. Stage success alone is not acceptance. Include a legal producer for every uncovered plan goal, then independent acceptance; context rotation does not erase failed hardware requirements.')
+        if state.telemetry.get("last_replan_rejection"):
+            payload["validation_feedback"] = state.telemetry["last_replan_rejection"]
+        for proposal_index in range(min(2, limit - attempts)):
+            attempt = attempts + proposal_index + 1
+            state.telemetry["replan_attempts"] = attempt
+            payload["run_budget"] = self.context["run_budget"].to_dict()
+            self._create_session_checkpoint(state, "replan_requested")
+            emit_llm_event(self.context, "ReplanRequested", {"run_id": state.run_id, "attempt": attempt, "reason": reason,
+                           "correcting_rejection": proposal_index > 0})
+            # Provider/budget failures are not invalid plans: do not automatically
+            # send another paid request. The shared client owns all call accounting.
+            try:
+                plan = self.llm_client.complete_json(
+                    system_prompt="You are the global planner. Replace unfinished work using current evidence. Correct validation_feedback if present without changing the goal or permissions. Return only the requested JSON contract.",
+                    user_prompt=json.dumps(payload, ensure_ascii=False, default=str),
+                    schema=constrained_plan_schema(payload['available_actions']) if state.task.get('task_type') == 'hls_project' else TODO_PLAN_SCHEMA, temperature=0.0)
+            except AgentRuntimeError as exc:
+                emit_llm_event(self.context, "ReplanRejected", {"run_id": state.run_id, "attempt": attempt, "reason": str(exc),
+                               "stage": "model_request"})
+                self._create_session_checkpoint(state, "replan_request_failed")
+                return {"status": "blocked", "action": {"type": "request_replan"}, "observation": {"summary": str(exc)}}
+            proposal_ref = source_reference(plan, self.context, f"replan_proposal_{attempt}")
+            if state.task.get('task_type') == 'hls_project' and any(a['assigned_tool'] == 'project.accept' for a in payload['available_actions']):
+                from ..llm.plan_contract import compile_project_acceptance
+                plan = compile_project_acceptance(plan)
+            errors = []
+            coverage = None
+            stage = "authority"
+            try:
+                if plan.get("selected_skill") != state.selected_skill:
+                    raise ValueError("Replanning cannot widen or replace the run skill contract")
+                errors = self.guard.validate_todo_plan(plan, self.agent.registry, self.specialist_router, self.skill_registry)["errors"]
+                errors += self.skill_policy.validate_llm_plan_against_skill(plan, self.selected_skill, state.task)["errors"]
+                if any(str(t.get("assigned_tool", "")).startswith(("hls4ml.", "fallback.", "graph_rewrite.")) for t in plan["todos"]):
+                    errors.append("Replanning cannot reactivate retired implementation paths")
+                stage = "dependencies"
+                replacement = prepare_replan(self.todo_manager.todo_list, plan["todos"], revision=attempt)
+                active = [t.to_dict() for t in replacement.items if t.status != "cancelled"]
+                coverage = self.plan_coverage_validator.validate(state.goal_contract, active)
+                errors += [f"Missing goal: {item['requirement_id']}" for item in coverage["missing_requirements"]]
+                stage = "authority_and_goal_coverage"
+                if errors:
+                    raise ValueError("; ".join(errors))
+                stage = "verification_dependencies"
+                validate_mutation_dependencies(replacement)
+                stage = "task_skill"
+                for item in replacement.items:
+                    if item.status == "pending" and not item.dependencies:
+                        bind_task_skill(self.skill_registry, item, self.selected_skill, has_report=bool(state.report), task=runtime_task(state))
+            except (ValueError, KeyError, AgentRuntimeError) as exc:
+                if str(exc) not in errors:
+                    errors.append(str(exc))
+                missing = {r['requirement_id'] for r in (coverage or {}).get('missing_requirements', [])}
+                feedback = {"attempt": attempt, "stage": stage, "errors": errors,
+                    "missing_requirements":[{k:r.get(k) for k in ('requirement_id','description','accepted_tools')}
+                        for r in state.goal_contract.get('requirements',[]) if r['requirement_id'] in missing],
+                    "previous_proposal":{"selected_skill":plan.get('selected_skill'),
+                        "todos":[{k:t.get(k) for k in ('title','assigned_tool','assigned_specialist','dependencies')} for t in plan.get('todos',[])]},
+                    "proposal_ref":proposal_ref,
+                    "instruction":"Change the rejected strategy to satisfy these requirements using allowed tools. Return a complete replacement plan; the active DAG is unchanged."}
+                payload["validation_feedback"] = feedback
+                state.telemetry["last_replan_rejection"] = payload["validation_feedback"]
+                self._create_session_checkpoint(state, "replan_rejected")
+                emit_llm_event(self.context, "ReplanRejected", {"run_id": state.run_id, "attempt": attempt,
+                               "reason": str(exc), "stage": stage, "errors": errors})
+                if proposal_index == min(2, limit - attempts) - 1:
+                    return {"status": "blocked", "action": {"type": "request_replan"}, "observation": {"summary": str(exc)}}
+            else:
+                break
+        from ..core.incidents import record_replacements
+        record_replacements(state, state.todos, replacement.items)
+        self.todo_manager.todo_list = replacement
+        state.telemetry.pop("last_replan_rejection", None)
+        state.todos = replacement.items
+        state.telemetry["plan_revision"] = attempt
+        state.plan_coverage = coverage
+        state.llm_decisions.append({"phase": "replan", "revision": attempt, "reason_summary": plan.get("reason_summary")})
+        if reservation_id:
+            grant = self.context['run_budget'].to_dict()['work_reservations'][reservation_id]
+            eligible = [t.id for t in replacement.items if t.status == 'pending' and t.assigned_tool and
+                        self.agent.registry.get(t.assigned_tool).recovery_stage == grant['stage']]
+            if eligible:
+                bound = self.context['run_budget'].bind_recovery_work(reservation_id, eligible)
+                emit_llm_event(self.context, 'RecoveryWorkBound', {'run_id': state.run_id, 'reservation': bound})
+            else:
+                self._release_recovery_work(state, reservation_id, 'replacement_needs_no_matching_model_stage')
+        self._create_session_checkpoint(state, "replan_committed")
+        self.todo_manager.save(state.run_id, replacement)
+        emit_llm_event(self.context, "ReplanCommitted", {"run_id": state.run_id, "revision": attempt,
+                       "new_task_ids": [t.id for t in replacement.items if t.status == "pending"]})
+        return {"status": "replanned", "action": {"type": "request_replan"},
+                "observation": {"summary": plan.get("reason_summary"), "revision": attempt}}
+
     def execute_todo_with_react(self, state: AgentState, todo) -> dict[str, Any]:
         """Execute execute_todo_with_react at the llm_runtime boundary.
 
@@ -1098,6 +1452,19 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             The structured value promised by the function signature.
         """
         state.current_todo_id = todo.id
+        try:
+            if todo.assigned_tool and not self.agent.registry.get(todo.assigned_tool).dag_entrypoint:
+                raise ValueError(f"Specialist-local tool {todo.assigned_tool} cannot be dispatched as a DAG task")
+            bind_task_skill(self.skill_registry, todo, self.selected_skill, has_report=bool(state.report), task=runtime_task(state))
+        except (ValueError, KeyError) as exc:
+            error = build_error("PermissionDeniedError", str(exc), recoverable=False, source="task_skill").to_dict()
+            self.todo_manager.mark_failed(todo.id, error)
+            state.errors.append(error)
+            return {"status": "failed", "observation": {"error": error}}
+        if todo.context_scope.get("task_skill"):
+            emit_llm_event(self.context, "TaskSkillBound", {"run_id": state.run_id, "todo_id": todo.id,
+                           **todo.context_scope["task_skill"]})
+            self._create_session_checkpoint(state, f"task_skill_bound:{todo.id}")
         self.todo_manager.mark_started(todo.id)
         specialist = self.specialist_router.route(todo) if self.specialist_router else None
         if specialist is not None and todo.assigned_tool and todo.assigned_tool not in set(specialist.allowed_tools):
@@ -1208,7 +1575,7 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
                 scoped_state=scoped_state,
                 allowed_tools=allowed_tools,
                 allowed_actions=allowed_actions,
-                recent_observations=state.tool_results[-5:],
+                recent_observations=state.tool_results,
                 client=self.llm_client,
             )
         except AgentRuntimeError as exc:
@@ -1270,7 +1637,7 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         elif decision_name == "request_replan":
             reason = action.get("reason") or decision.get("reason_summary") or "Replan requested by LLM decision."
             self.todo_manager.mark_blocked(todo.id, reason)
-            observation = {"status": "blocked", "action": {"type": "request_replan"}, "observation": {"summary": reason}}
+            observation = self.replan_remaining(state, reason)
         elif decision_name == "mark_blocked":
             reason = action.get("reason") or decision.get("reason_summary") or "Blocked by LLM decision."
             self.todo_manager.mark_blocked(todo.id, reason)
@@ -1322,6 +1689,38 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         return specialist is not None and bool(todo.assigned_specialist)
 
     def reflect(self, state: AgentState, todo, observation: dict) -> AgentState:
+        memory = self._project_experiment_memory(state)
+        if memory.get('handoff') or (todo.error or {}).get('error_type') == 'ProjectStagnationError':
+            state.telemetry['project_handoff'] = memory.get('handoff') or (todo.error or {}).get('details')
+            emit_llm_event(self.context, 'ProjectOwnerReviewRequired', {'run_id':state.run_id,
+                'todo_id':todo.id, 'handoff':state.telemetry['project_handoff']})
+            # Keep normal error/checkpoint bookkeeping, without a paid advisory
+            # reflection or a new plan that merely restarts the same plateau.
+            return super().reflect(state, todo, observation)
+        if self.context.get("project_coordination"):
+            return state  # Project results are reviewed by the persistent planner.
+        managed = (self._is_llm_candidate_verification_failure(todo, observation)
+                   or self._is_llm_candidate_generation_failure(todo, observation)
+                   or self._is_llm_candidate_timing_not_met(state, todo, observation))
+        if managed or (observation.get('status') in {'completed', 'skipped'} and not observation.get('error_type')):
+            return self._reflect_with_recovery(state, todo, observation)
+        try:
+            reservation_id = self._reserve_recovery_work(state)
+        except BudgetExceededError:
+            return super().reflect(state, todo, observation)
+        interrupted = False
+        try:
+            with self.context['run_budget'].recovery_control_scope(reservation_id):
+                return self._reflect_with_recovery(state, todo, observation)
+        except (KeyboardInterrupt, InterruptedError):
+            interrupted = True
+            raise
+        finally:
+            grant = self.context['run_budget'].to_dict()['work_reservations'].get(reservation_id)
+            if not interrupted and grant and not grant['eligible_todo_ids']:
+                self._release_recovery_work(state, reservation_id, 'reflection_did_not_schedule_execution')
+
+    def _reflect_with_recovery(self, state: AgentState, todo, observation: dict) -> AgentState:
         """Execute reflect at the llm_runtime boundary.
 
         This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
@@ -1334,6 +1733,8 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         Returns:
             The structured value promised by the function signature.
         """
+        if observation.get("action", {}).get("type") == "request_replan":
+            return state
         if observation.get("status") in {"completed", "skipped"} and not observation.get("error_type"):
             return super().reflect(state, todo, observation)
         try:
@@ -1345,26 +1746,35 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
                     "run_id": state.run_id,
                     "status": state.status,
                     "selected_path": state.selected_path,
-                    "errors": state.errors[-5:],
+                    "errors": state.errors,
+                    "available_actions": self._reflection_actions(),
+                    "recovery_policy": self._reflection_recovery_policy(state, todo, observation),
+                    "task": state.task,
+                    "goal_contract": state.goal_contract,
                 },
                 client=self.llm_client,
             )
-        except AgentRuntimeError as exc:
-            state.errors.append(exc.error.to_dict())
+        except (AgentRuntimeError, ValueError, OSError) as exc:
+            error = exc.error if isinstance(exc, AgentRuntimeError) else build_error(
+                "ReflectionContextError", str(exc), recoverable=True, source="reflection.context")
             emit_llm_event(
                 self.context,
                 "LLMReflectFailed",
                 {
                     "run_id": state.run_id,
                     "todo_id": todo.id,
-                    "error_type": exc.error.error_type,
-                    "message": exc.error.message,
+                    "error_type": error.error_type,
+                    "message": error.message,
                 },
             )
-            self.todo_manager.mark_failed(todo.id, exc.error.to_dict())
-            state.status = "failed"
-            state.todos = self.todo_manager.todo_list.items
-            return state
+            state.llm_decisions.append({
+                "phase": "reflect_guard", "todo_id": todo.id,
+                "decision": "reject_invalid_reflection", "status": "contained",
+                "error": error.to_dict(),
+            })
+            # Reflection is advisory. Its malformed output or unavailable provider
+            # must not erase the original failure or bypass deterministic recovery.
+            return super().reflect(state, todo, observation)
         guard = self.guard.validate_reflection(reflection, state.selected_skill)
         if guard["status"] != "valid":
             emit_llm_event(
@@ -1381,11 +1791,17 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
                 "decision": reflection.get("decision"),
             }
         )
+        managed_repair = self._reflection_recovery_policy(state, todo, observation)["owner"] == "runtime_candidate_chain"
+        recovery_intent = []
         for new_todo in reflection.get("new_todos", []):
             title = new_todo.get("title")
             if not title:
                 continue
-            validation = self._validate_reflection_todo(new_todo)
+            # A permitted local primitive may describe recovery intent. It must
+            # never be executed directly or appended behind a failed predecessor.
+            validation = self._validate_reflection_todo(new_todo, require_entrypoint=False)
+            if managed_repair:
+                validation = {"status": "invalid", "errors": ["Recovery is owned by the runtime's bounded repair chain; duplicate mutation or verification rejected."]}
             if validation["status"] != "valid":
                 emit_llm_event(
                     self.context,
@@ -1414,20 +1830,93 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
                     }
                 )
                 continue
-            self.todo_manager.append_item(
-                title=title,
-                description=new_todo.get("description", title),
-                priority=int(new_todo.get("priority", todo.priority + 1)),
-                assigned_tool=new_todo.get("assigned_tool"),
-                assigned_specialist=new_todo.get("assigned_specialist"),
-                dependencies=[todo.id],
-                inputs=new_todo.get("inputs", {}),
-            )
+            recovery_intent.append(new_todo)
         state.memory_candidates.extend(reflection.get("memory_candidates", []))
+        if not managed_repair and (reflection.get("decision") == "request_replan" or recovery_intent):
+            emit_llm_event(self.context, "ReflectionRecoveryRouted", {
+                "run_id": state.run_id, "todo_id": todo.id, "decision": reflection.get("decision"),
+                "proposal_count": len(recovery_intent), "route": "transactional_replan"})
+            result = self.replan_remaining(state,
+                reflection.get("reason_summary") or "Reflection proposed recovery work",
+                recovery_intent=recovery_intent)
+            # A rejected/unaffordable replan leaves the active DAG unchanged. Never
+            # fall through to appending the same unchecked proposals.
+            if result["status"] == "replanned":
+                return state
+        elif managed_repair and reflection.get("decision") == "request_replan":
+            emit_llm_event(self.context, "ReflectionRecoveryRouted", {
+                "run_id": state.run_id, "todo_id": todo.id, "decision": "request_replan",
+                "proposal_count": 0, "route": "runtime_candidate_chain"})
         state.todos = self.todo_manager.todo_list.items
         return super().reflect(state, todo, observation)
 
-    def _validate_reflection_todo(self, todo_spec: dict[str, Any]) -> dict[str, Any]:
+    def _reflection_recovery_policy(self, state, todo, observation):
+        managed = (self._is_llm_candidate_verification_failure(todo, observation)
+                   or self._is_llm_candidate_generation_failure(todo, observation)
+                   or self._is_llm_candidate_timing_not_met(state, todo, observation))
+        local_outcome = dict((todo.error or {}).get("details", {}))
+        if state.task.get('task_type') == 'hls_project':
+            local_outcome['candidate'] = self._project_candidate_snapshot(state)
+            for key in ('budget_scope', 'journal_path'):
+                local_outcome.pop(key, None)
+        return {"owner": "runtime_candidate_chain" if managed else "global_planner",
+                "automatic_repair": "bounded_by_candidate_repair_budget" if managed else "none",
+                "new_todos_semantics": "advisory_only; runtime repair owns recovery" if managed else "advisory_recovery_intent_via_transactional_replan",
+                "local_outcome": local_outcome,
+                "run_budget": self.context["run_budget"].to_dict(),
+                "replan_attempts_used": int(state.telemetry.get("replan_attempts", 0))}
+
+    def _project_experiment_memory(self, state):
+        task = getattr(state, 'task', {})
+        if task.get('task_type') != 'hls_project' or not task.get('project_contract'):
+            return {}
+        import hashlib
+        from ..core.project_workspace import project_service
+        from ..core.model_context import project_inputs
+        from ..core.task_working_set import load_handoff
+        project = project_inputs(project_service(self.context).inspect(), None, {})['project']
+        identity = hashlib.sha256(json.dumps(project, sort_keys=True).encode()).hexdigest()
+        return load_handoff(self.context['run_dir'], identity).get('experiments') or {}
+
+    def _project_candidate_snapshot(self, state):
+        from ..core.project_workspace import project_service
+        from ..core.model_context import candidate_snapshot
+        if not state.task.get('project_contract'):
+            return {}
+        # Re-read immutable artifacts, so an old failed Todo cannot certify a new edit.
+        result = candidate_snapshot(project_service(self.context).accept())
+        memory = self._project_experiment_memory(state)
+        if memory:
+            from ..core.experiment_memory import experiment_view
+            result['experiments'] = experiment_view(memory)
+        for todo in reversed(state.todos):
+            previous = (todo.error or {}).get('details', {}).get('candidate', {})
+            if 'recent_attempts' in previous:
+                # Historical operations are context, never current acceptance proof.
+                result['recent_attempts'] = previous['recent_attempts'][-8:]
+                if previous.get('continuity'):
+                    result['continuity'] = previous['continuity']
+                break
+        return result
+
+    def _reflection_actions(self) -> list[dict[str, Any]]:
+        """Expose actual active tool ownership within the selected skill to reflection."""
+        allowed = getattr(self.selected_skill, "allowed_tools", None)
+        tools = {spec.name for spec in self.agent.registry.list_tools(include_aliases=False)
+                 if not spec.name.startswith(("hls4ml.", "fallback.", "graph_rewrite."))
+                 and getattr(spec, "dag_entrypoint", True)
+                 and (allowed is None or spec.name in allowed)}
+        owners: dict[str, list[str]] = {}
+        for specialist in self.specialist_router.list_specialists():
+            for name in specialist.get("allowed_tools", []):
+                owners.setdefault(name, []).append(specialist["name"])
+        from ..llm.plan_contract import PROJECT_ACTIONS
+        semantics = {a['assigned_tool']:a['effect'] for a in PROJECT_ACTIONS}
+        return [{"assigned_tool": name, "assigned_specialist": owner,
+                 **({'effect':semantics[name]} if name in semantics else {})}
+                for name in sorted(tools) for owner in owners.get(name, [None])]
+
+    def _validate_reflection_todo(self, todo_spec: dict[str, Any], *, require_entrypoint: bool = True) -> dict[str, Any]:
         """Implement the internal _validate_reflection_todo helper.
 
         Keep this helper focused on local normalization or calculation; callers should enforce public permission and evidence boundaries.
@@ -1441,10 +1930,20 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
         errors: list[str] = []
         tool_name = todo_spec.get("assigned_tool")
         specialist_name = todo_spec.get("assigned_specialist")
-        tools = {spec.name for spec in self.agent.registry.list_tools()}
+        tools = {spec.name: spec for spec in self.agent.registry.list_tools()}
         specialist_specs = {item["name"]: item for item in self.specialist_router.list_specialists()}
         if tool_name and tool_name not in tools:
             errors.append(f"Unknown tool: {tool_name}")
+        if tool_name in tools and require_entrypoint and not tools[tool_name].dag_entrypoint:
+            errors.append(f"Specialist-local tool {tool_name} cannot be scheduled as a DAG entrypoint.")
+        allowed_tools = getattr(self.selected_skill, "allowed_tools", None)
+        allowed_specialists = getattr(self.selected_skill, "allowed_specialists", None)
+        if tool_name and allowed_tools is not None and tool_name not in allowed_tools:
+            errors.append(f"Tool {tool_name} is outside the selected Skill contract.")
+        if specialist_name and allowed_specialists is not None and specialist_name not in allowed_specialists:
+            errors.append(f"Specialist {specialist_name} is outside the selected Skill contract.")
+        if str(tool_name or "").startswith(("hls4ml.", "fallback.", "graph_rewrite.")):
+            errors.append("Recovery cannot reactivate a retired implementation path.")
         if specialist_name and specialist_name not in specialist_specs:
             errors.append(f"Unknown specialist: {specialist_name}")
 

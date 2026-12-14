@@ -19,6 +19,7 @@ from .episodic_memory import build_episodic_candidate
 from .memory_policy import MemoryPolicy
 from .semantic_memory import build_semantic_candidates
 from .skills import build_skill_candidates
+from .experience import build_experience_card, verified_state, file_digest
 
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_<>.-]+")
@@ -386,6 +387,13 @@ class MemoryManager:
         """
         value = self._memory_item_value(item)
         sanitized_value = sanitize_memory_payload(value)
+        if item.get("memory_type") == "experience_card" and isinstance(value, dict):
+            report = value.get("report") or {}
+            compact = {"applicability": value.get("applicability"), "shapes": value.get("observed_shapes"),
+                       "path": value.get("selected_path"), "latency": report.get("latency"),
+                       "resources": report.get("resources"), "failures": value.get("failure_signatures"),
+                       "observation": value.get("observation_type"), "causal_improvement_proven": False}
+            return sanitize_memory_text(json.dumps(compact, ensure_ascii=False))
         return sanitize_memory_text(f"{item['key']} {json.dumps(sanitized_value, ensure_ascii=False)}")
 
     def _memory_source_tokens(self, item: dict[str, Any]) -> set[str]:
@@ -523,6 +531,12 @@ class MemoryManager:
         state = self._read_json(run_dir / "state.json", {})
         candidates: list[dict] = []
         if state:
+            candidates.append(build_experience_card(state, run_dir))
+            for method in candidates[0]["value"].get("methods", []):
+                if method.get("trigger", {}).get("error_type"):
+                    candidates.append({"kind": "failure", "key": f"failure.{run_id}.{method['method_id']}",
+                        "summary": method["action"]["instruction"], "value": {"method": method, "task_fingerprint": candidates[0]["value"]["task_fingerprint"]},
+                        "confidence": .7 if method["evidence_grade"] == "verified_method" else .25})
             candidates.append(build_episodic_candidate(state))
             candidates.extend(build_semantic_candidates(state))
             candidates.extend(build_skill_candidates(state))
@@ -634,9 +648,22 @@ class MemoryManager:
             The structured value promised by the function signature.
         """
         promoted: list[dict[str, Any]] = []
+        from ..core.independent_oracle import reference_required
+        source_root = self._run_dir(run_id)
+        source_state = self._read_json(source_root / "state.json", {})
+        stale_independent_evidence = reference_required(source_state) and not verified_state(source_state, source_root)
         for raw_candidate in candidates:
+            if raw_candidate.get("kind") == "experience_card":
+                # Never accept a model-supplied `verified` flag or rewritten evidence.
+                run_dir = self._run_dir(run_id)
+                source_state = self._read_json(run_dir / "state.json", {})
+                if not source_state:
+                    continue
+                raw_candidate = build_experience_card(source_state, run_dir)
             candidate = self._sanitize_candidate(raw_candidate)
             memory_type = self.policy.classify(candidate)
+            if stale_independent_evidence and memory_type not in {"failure", "episodic"}:
+                continue
             if not self.policy.should_promote(candidate):
                 continue
             memory_id, created = self._save_governed_memory(
@@ -722,6 +749,73 @@ class MemoryManager:
             return "episodic"
         return "general"
 
+    def retrieve_context(self, task, *, failure=None, token_budget=2200, identity=None):
+        """Recall typed current evidence across tasks before context-budget selection."""
+        from .context import compatible, task_query, rank_context, select_context
+        scope = self._identity(identity)
+        rows = self.repository.list_memory_items(["experience_card", "failure", "verified_implementation",
+            "parameter_experience", "optimization", "implementation", "skill", "semantic", "episodic"],
+            namespace=scope["namespace"] if identity else None, user_id=scope.get("user_id"), project_id=scope.get("project_id"))
+        candidates, rejected, seen_sources = [], [], set()
+        for row in rows:
+            value = self._memory_item_value(row)
+            if not isinstance(value, dict):
+                rejected.append({"id": str(row["id"]), "selected": False, "reason": "unstructured_legacy_observation"})
+                continue
+            if row["memory_type"] == "failure":
+                method = value.get("method") or {}
+                refs = method.get("evidence_refs") or []
+                if (not refs or any(not Path(ref.get("path", "")).is_file()
+                        or file_digest(ref["path"]) != ref.get("sha256") for ref in refs)):
+                    rejected.append({"id": str(row["id"]), "selected": False, "reason": "missing_current_evidence"})
+                    continue
+                if compatible(task, method.get("scope"), failure):
+                    candidates.append({"id": str(row["id"]), "memory_type": "failure_method", "method": method,
+                        "source_run_id": row["source_run_id"], "transfer_scope": method["scope"],
+                        "text": json.dumps({k: method[k] for k in ("trigger", "action", "outcome", "observation") if k in method}, ensure_ascii=False),
+                        "evidence_refs": refs, "evidence_grade": "failure_observation", "causal_improvement_proven": False,
+                        "metadata": {"source_tasks": [value["task_fingerprint"]] if value.get("task_fingerprint") else []}})
+                continue
+            root = (value.get("provenance") or {}).get("run_dir")
+            if not root:
+                proposed = self.runs_root / str(row.get("source_run_id") or "")
+                if row.get("source_run_id") and (proposed / "state.json").is_file():
+                    root = str(proposed)
+                else:
+                    receipt = ((value.get("report") or {}).get("evidence_receipt") or {}).get("evidence_assessment") or {}
+                    raw_path = receipt.get("artifact_path")
+                    if raw_path:
+                        root = next((str(p) for p in Path(raw_path).parents if p.name == row.get("source_run_id")), None)
+            if not root or self.workspace_root not in Path(root).resolve().parents:
+                rejected.append({"id": str(row["id"]), "selected": False, "reason": "missing_current_evidence"})
+                continue
+            if str(Path(root).resolve()) in seen_sources:
+                continue
+            seen_sources.add(str(Path(root).resolve()))
+            # Re-extract legacy cards from their immutable source, without
+            # migrating or rewriting production memory during retrieval.
+            source = self._read_json(Path(root) / "state.json", {})
+            if not source or source.get("run_id") != row.get("source_run_id") or not verified_state(source, root):
+                rejected.append({"id": str(row["id"]), "selected": False, "reason": "missing_current_evidence"})
+                continue
+            card = build_experience_card(source, root)["value"] if source else value
+            for method in card.get("methods", []):
+                if not compatible(task, method["scope"], failure):
+                    rejected.append({"id": f"{row['id']}/{method['method_id']}", "selected": False, "reason": "incompatible_conditions"})
+                    continue
+                candidates.append({"id": f"{row['id']}/{method['method_id']}", "memory_type": "experience_method",
+                    "source_run_id": row["source_run_id"], "transfer_scope": method["scope"], "method": method,
+                    "text": json.dumps({k: method[k] for k in ("trigger", "action", "outcome", "observation") if k in method}, ensure_ascii=False),
+                    "evidence_refs": method["evidence_refs"], "evidence_grade": method["evidence_grade"],
+                    "causal_improvement_proven": False,
+                    "metadata": {"source_tasks": [card["task_fingerprint"]], "memory_id": row["id"]}})
+        query = task_query(task, failure)
+        ranked = rank_context(query, candidates, getattr(self.rag_memory, "semantic_engine", None))
+        selected, audit = select_context(task, ranked, token_budget, failure)
+        audit["decisions"] = rejected + audit["decisions"]
+        audit.update(query=query, eligible_count=len(candidates))
+        return {"status": "success", "results": selected, "selection": audit}
+
     def retrieve_similar_experiences(
         self,
         query: str,
@@ -742,7 +836,7 @@ class MemoryManager:
         """
         scope = self._identity(identity)
         items = self.repository.list_memory_items(
-            ["episodic", "implementation", "optimization", "verified_implementation", "parameter_experience", "conversation"],
+            ["experience_card", "episodic", "implementation", "optimization", "verified_implementation", "parameter_experience", "conversation"],
             namespace=scope["namespace"] if identity else None,
             user_id=scope.get("user_id"),
             project_id=scope.get("project_id"),
@@ -756,9 +850,21 @@ class MemoryManager:
             score = self._adjust_memory_score(query, item, text, _score(query, text))
             score += 0.12 * float(item.get("feedback_score") or 0.0)
             if score > 0:
-                scored.append({"id": item["id"], "memory_type": item["memory_type"], "score": round(score, 4), "text": text[:400], "source_run_id": item.get("source_run_id")})
+                scored.append({"id": item["id"], "memory_type": item["memory_type"], "score": round(score, 4), "text": text[:1200 if item["memory_type"] == "experience_card" else 400], "source_run_id": item.get("source_run_id")})
         scored.sort(key=lambda item: item["score"], reverse=True)
         selected = scored[:top_k]
+        source_items = {item["id"]: item for item in items}
+        accepted = []
+        for item in selected:
+            if item["memory_type"] == "experience_card":
+                value = self._memory_item_value(source_items[item["id"]])
+                root = (value.get("provenance") or {}).get("run_dir")
+                if not root or not verified_state(value, root):
+                    continue
+                item["metadata"] = {"applicability": value.get("applicability"), "verified_observation": True}
+                item["citation"] = {"run_id": item["source_run_id"], "trace": value["provenance"]["trace_path"]}
+            accepted.append(item)
+        selected = accepted
         self.repository.touch_memory_items([int(item["id"]) for item in selected])
         return selected
 
@@ -956,6 +1062,17 @@ class MemoryManager:
         """
         from .feedback_governance import FeedbackGovernor
 
+        evidence = dict(evidence or {})
+        evidence["run_verified"] = False
+        if evidence.get("run_id"):
+            root = self._run_dir(str(evidence["run_id"])).resolve()
+            if self.runs_root in root.parents:
+                state = self._read_json(root / "state.json", {})
+                used = state.get("retrieved_memories", []) + state.get("rag_context", [])
+                cited = any(str(item.get("id")) in {str(memory_id), f"memory:{memory_id}"} for item in used)
+                evidence["exposure_in_verified_run"] = bool(cited and verified_state(state, root))
+                # The run_verified field is not a reward signal. Adoption is a
+                # separate declaration and causal benefit still needs review.
         return FeedbackGovernor(self.repository).submit(memory_id, score, reason, user_id, evidence)
 
     def forget(self, memory_id: int, reason: str = "user_request") -> dict[str, Any]:

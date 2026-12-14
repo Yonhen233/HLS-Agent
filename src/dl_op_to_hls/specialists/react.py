@@ -104,11 +104,14 @@ class SpecialistReActDecider:
             payload = {
                 "context_envelope": envelope.to_dict(),
                 "allowed_tools": allowed_tools,
-                "recent_observations": recent_observations[-5:],
+                "recent_observations": recent_observations,
                 "preferred_tool": preferred_tool,
                 "candidate_arguments": arguments,
                 "allowed_actions": SPECIALIST_REACT_ACTIONS,
             }
+            from ..core.prompt_projection import project_payload
+            payload = project_payload(payload, client.context, 'specialist_react', envelope.max_context_tokens,
+                protected=('allowed_tools', 'preferred_tool', 'allowed_actions'))
             decision = client.complete_json(
                 system_prompt=prompts.resolve_prompt(client.context, "specialist_react"),
                 user_prompt=json.dumps(payload, ensure_ascii=False, default=str),

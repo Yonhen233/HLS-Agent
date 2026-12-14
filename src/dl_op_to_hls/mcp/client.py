@@ -5,6 +5,8 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
+from ..core.process_control import ProcessTree, check_cancelled, current_cancellation
+
 import json
 import os
 import queue
@@ -74,6 +76,7 @@ class StdioMCPClient:
         self.stderr_path = Path(stderr_path) if stderr_path else None
         self.notification_handler = notification_handler
         self._process: subprocess.Popen[str] | None = None
+        self._process_tree: ProcessTree | None = None
         self._reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
@@ -114,6 +117,7 @@ class StdioMCPClient:
         Returns:
             The structured value promised by the function signature.
         """
+        check_cancelled()
         if self.alive:
             return self.server_info
         process_env = os.environ.copy()
@@ -127,7 +131,7 @@ class StdioMCPClient:
         process_env.update(self.env)
         process_env["PYTHONUNBUFFERED"] = "1"
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        self._process = subprocess.Popen(
+        self._process_tree = ProcessTree(
             self.command,
             cwd=self.cwd,
             env=process_env,
@@ -140,6 +144,7 @@ class StdioMCPClient:
             bufsize=1,
             creationflags=creationflags,
         )
+        self._process = self._process_tree.process
         self._reader = threading.Thread(target=self._read_loop, name=f"{self.name}-reader", daemon=True)
         self._stderr_reader = threading.Thread(
             target=self._stderr_loop,
@@ -227,6 +232,7 @@ class StdioMCPClient:
         Returns:
             The structured value promised by the function signature.
         """
+        check_cancelled(cancellation_token)
         self.start()
         # tools/call is never transport-retried: the server may have completed a
         # side effect before the connection failed. ToolRegistry owns safe retry.
@@ -277,6 +283,8 @@ class StdioMCPClient:
         Returns:
             The structured value promised by the function signature.
         """
+        cancellation_token = cancellation_token or current_cancellation()
+        check_cancelled(cancellation_token)
         if not self.alive and method != "initialize":
             self.start()
         request_id = self._allocate_id()
@@ -300,11 +308,16 @@ class StdioMCPClient:
                     break
                 except queue.Empty:
                     continue
+        except (InterruptedError, TimeoutError, KeyboardInterrupt):
+            # A cancellation notification alone does not stop synchronous tool
+            # threads. Closing the owned server tree collects their children.
+            self.close()
+            raise
         except (BrokenPipeError, OSError) as exc:
             if retry:
                 self.close()
                 self.start()
-                return self.request(method, params, timeout_seconds=timeout, retry=False)
+                return self.request(method, params, timeout_seconds=timeout, retry=False, cancellation_token=cancellation_token)
             raise MCPProtocolError(f"MCP request {method} failed for {self.name}: {exc}") from exc
         finally:
             with self._pending_lock:
@@ -356,6 +369,8 @@ class StdioMCPClient:
         """
         process = self._process
         self._process = None
+        tree = self._process_tree
+        self._process_tree = None
         if process is None:
             return
         if process.stdin:
@@ -363,7 +378,9 @@ class StdioMCPClient:
                 process.stdin.close()
             except OSError:
                 pass
-        if process.poll() is None:
+        if tree is not None:
+            tree.close()
+        elif process.poll() is None:
             process.terminate()
             try:
                 process.wait(timeout=2)

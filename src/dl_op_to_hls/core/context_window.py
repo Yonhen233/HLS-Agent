@@ -32,7 +32,7 @@ class ContextWindowManager:
         self,
         records: list[dict[str, Any]],
         *,
-        max_items: int = 6,
+        max_items: int | None = None,
         max_tokens: int = 1200,
     ) -> list[dict[str, Any]]:
         """Execute compact_records at the context_window boundary.
@@ -64,12 +64,12 @@ class ContextWindowManager:
             if fingerprint in seen:
                 continue
             item_tokens = self.token_budget.estimate_tokens(compact)
-            if selected and used_tokens + item_tokens > max_tokens:
+            if self.token_budget.estimate_tokens(selected + [compact]) > max_tokens:
                 continue
             selected.append(compact)
             seen.add(fingerprint)
             used_tokens += item_tokens
-            if len(selected) >= max_items:
+            if max_items is not None and len(selected) >= max_items:
                 break
         return selected
 
@@ -77,7 +77,7 @@ class ContextWindowManager:
         self,
         observations: list[dict[str, Any]],
         *,
-        max_items: int = 5,
+        max_items: int | None = None,
         max_tokens: int = 700,
     ) -> list[dict[str, Any]]:
         """Execute compact_recent_observations at the context_window boundary.
@@ -105,11 +105,13 @@ class ContextWindowManager:
                 ),
             }
             cost = self.token_budget.estimate_tokens(compact)
-            if compacted and used + cost > max_tokens:
+            if self.token_budget.estimate_tokens(compacted + [compact]) > max_tokens:
+                continue
+            if compact in compacted:
                 continue
             compacted.append(compact)
             used += cost
-            if len(compacted) >= max_items:
+            if max_items is not None and len(compacted) >= max_items:
                 break
         compacted.reverse()
         return compacted

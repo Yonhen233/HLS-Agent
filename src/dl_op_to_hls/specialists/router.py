@@ -80,6 +80,9 @@ def build_default_router(runtime_context: dict | None = None) -> SpecialistRoute
     Returns:
         The structured value promised by the function signature.
     """
+    if (runtime_context or {}).get("project_coordination"):
+        # Feedback and memory run at lifecycle events, never as executable DAG assignments.
+        return SpecialistRouter([CodegenSpecialist(runtime_context), VerificationSpecialist(runtime_context)])
     return SpecialistRouter(
         [
             CodegenSpecialist(runtime_context),

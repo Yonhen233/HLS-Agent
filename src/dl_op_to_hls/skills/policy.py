@@ -74,7 +74,8 @@ class SkillPolicy:
         if selected_skill.name == "unsupported_boundary_flow" or "safety_only" in selected_skill.tags:
             errors.append("Safety-only Skills are legacy evidence contracts, not executable LLM plans.")
         max_steps = int(selected_skill.budget_policy.get("max_steps", 24))
-        if len(todos) > max_steps:
+        coordinated = selected_skill.intent == 'continuous_todoplan_project'
+        if not coordinated and len(todos) > max_steps:
             errors.append(f"Skill {selected_skill.name} plan exceeds max_steps={max_steps}.")
         if "report_metrics_available" in selected_skill.preconditions and not self._task_has_report_metrics(task or {}):
             errors.append(
@@ -101,7 +102,7 @@ class SkillPolicy:
                 # soft-check later after full scan
                 pass
         for tool_name, count in tool_counts.items():
-            if count > 2:
+            if not coordinated and count > 2:
                 errors.append(f"Initial plan repeats tool {tool_name} {count} times; repairs must be added after observations.")
         if verification_required and any(
             todo.get("assigned_tool") in {"llm.generate_hls_candidate", "llm.generate_candidate"} for todo in todos

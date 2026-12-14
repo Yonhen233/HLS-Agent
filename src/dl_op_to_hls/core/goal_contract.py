@@ -5,13 +5,15 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+import math
 from pathlib import Path
 from typing import Any
 
 
 SUCCESS_PATHS = {
     "llm_candidate_path",
+    "existing_hls_project_path",
 }
 
 
@@ -140,6 +142,16 @@ class GoalContractBuilder:
             ),
         ]
 
+        if task_type == "hls_project" and task.get("project_contract"):
+            for position, requirement in enumerate(requirements):
+                if requirement.requirement_id == "implementation.resolved":
+                    requirements[position] = replace(requirement, accepted_tools=("project.optimize",))
+                elif requirement.requirement_id in {"implementation.verified", "report.produced", "implementation.timing"}:
+                    requirements[position] = replace(requirement, verifier="project_contract_current", accepted_tools=("project.accept",))
+            if task['project_contract'].get('compiled_requirements'):
+                requirements.append(GoalRequirement('project.constraints_verified',
+                    'Every declared or recognized required constraint has current-revision evidence; unsupported checks cannot pass.',
+                    'project_contract_current', accepted_tools=('project.accept',), evidence_types=('requirement_coverage',)))
         for index, item in enumerate(task.get("acceptance_criteria") or [], start=1):
             if not isinstance(item, dict):
                 continue
@@ -314,7 +326,7 @@ class CompletionGate:
             item
             for item in receipts
             if str(item.get("tool_name") or "").startswith(("vivado.", "verify."))
-            or item.get("tool_name") == "verify_candidate.run"
+            or item.get("tool_name") in {"verify_candidate.run", "project.accept"}
         ]
         mock_only = bool(critical_receipts) and not any(
             item.get("valid") and not item.get("mock_evidence") for item in critical_receipts
@@ -399,7 +411,18 @@ class CompletionGate:
         selected_path = getattr(state, "selected_path", None)
         artifacts = getattr(state, "artifacts", {}) or {}
 
-        if verifier == "tool_succeeded":
+        if verifier == "project_contract_current":
+            from .project_workspace import ProjectWorkspace
+            try:
+                workspace = ProjectWorkspace(artifacts["run_dir"], state.task["project_contract"])
+                proof = workspace.accept()
+                stored = (getattr(state, "verification", None) or {}).get("project_contract_evidence") or {}
+                matched = [r for r in receipts if r.get("tool_name") == "project.accept" and r.get("valid") and r.get("status") == "verified"]
+                satisfied = bool(matched) and proof.get("passed") is True and stored.get("revision") == proof["revision"] and stored.get("passed") is True
+                evidence = [proof]
+            except (KeyError, ValueError, OSError) as exc:
+                evidence = [{"passed": False, "reason": str(exc)}]
+        elif verifier == "tool_succeeded":
             matched = [item for item in receipts if item.get("tool_name") in accepted_tools and item.get("valid")]
             if not matched:
                 matched = [
@@ -428,6 +451,15 @@ class CompletionGate:
                 verification = getattr(state, "verification", None)
                 satisfied = is_functionally_verified(verification)
                 evidence = [verification] if verification else []
+                from .independent_oracle import reference_required, reference_is_current
+                snapshot = {"task": getattr(state, "task", {}), "verification": verification,
+                            "report": getattr(state, "report", None), "evidence_receipts": receipts}
+                if reference_required(snapshot):
+                    from ..memory.experience import verified_state
+                    current = bool(artifacts.get("run_dir")) and reference_is_current(snapshot, artifacts["run_dir"])
+                    current = current and verified_state(snapshot, artifacts["run_dir"])
+                    satisfied = satisfied and current
+                    evidence.append({"independent_reference_current": current})
         elif verifier == "report_or_boundary":
             if getattr(state, "terminal_outcome", None) == "blocked" or selected_path == "unsupported_path":
                 boundary = artifacts.get("unsupported_report") or self._completed_tool(state, "report.write_unsupported")
@@ -461,6 +493,18 @@ class CompletionGate:
             field_name = str(parameters.get("field") or "")
             satisfied = getattr(state, field_name, None) == parameters.get("value")
             evidence = [getattr(state, field_name, None)]
+        elif verifier == "report_metric":
+            report = getattr(state, "report", None) or {}
+            field_name = str(parameters.get("field") or "")
+            value = report
+            for key in field_name.split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            bounds = {key: parameters[key] for key in ("min", "max") if key in parameters}
+            numeric = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            satisfied = (bool(bounds) and numeric(value) and all(numeric(v) for v in bounds.values())
+                         and ("min" not in bounds or value >= bounds["min"])
+                         and ("max" not in bounds or value <= bounds["max"]))
+            evidence = {"field": field_name, "value": value, "bounds": bounds}
 
         return {
             "requirement_id": str(requirement.get("requirement_id")),

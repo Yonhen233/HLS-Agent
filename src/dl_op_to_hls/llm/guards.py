@@ -45,7 +45,7 @@ class LLMGuard:
             except KeyError:
                 errors.append(f"Unknown selected_skill: {selected_skill}")
 
-        tools = {spec.name for spec in tool_registry.list_tools()}
+        tools = {spec.name: spec for spec in tool_registry.list_tools()}
         specialist_specs = {item["name"]: item for item in specialist_router.list_specialists()}
         specialists = set(specialist_specs)
         private_tool_owners: dict[str, list[str]] = {}
@@ -57,6 +57,8 @@ class LLMGuard:
             specialist_name = todo.get("assigned_specialist")
             if tool_name and tool_name not in tools:
                 errors.append(f"Todo #{index} uses unknown tool: {tool_name}")
+            if tool_name in tools and not tools[tool_name].dag_entrypoint:
+                errors.append(f"Todo #{index} uses specialist-local tool {tool_name} as a DAG entrypoint.")
             if specialist_name and specialist_name not in specialists:
                 errors.append(f"Todo #{index} uses unknown specialist: {specialist_name}")
             if tool_name in private_tool_owners and not specialist_name:
@@ -136,8 +138,32 @@ class LLMGuard:
             The structured value promised by the function signature.
         """
         errors: list[str] = []
+        if not isinstance(reflection, dict):
+            return {"status": "invalid", "errors": ["Reflection must be an object."]}
         if "new_todos" not in reflection:
             errors.append("Reflection payload must include new_todos.")
+        todos = reflection.get("new_todos")
+        if not isinstance(todos, list):
+            errors.append("Reflection new_todos must be an array.")
+        else:
+            for index, todo in enumerate(todos):
+                if not isinstance(todo, dict):
+                    errors.append(f"Reflection todo #{index} must be an object.")
+                    continue
+                if not isinstance(todo.get("title"), str) or not todo["title"].strip():
+                    errors.append(f"Reflection todo #{index} needs a nonempty title.")
+                if "inputs" in todo and not isinstance(todo["inputs"], dict):
+                    errors.append(f"Reflection todo #{index} inputs must be an object.")
+                if "priority" in todo and type(todo["priority"]) is not int:
+                    errors.append(f"Reflection todo #{index} priority must be an integer.")
+                for field in ("assigned_tool", "assigned_specialist"):
+                    if todo.get(field) is not None and not isinstance(todo[field], str):
+                        errors.append(f"Reflection todo #{index} {field} must be a string or null.")
+                if "description" in todo and not isinstance(todo["description"], str):
+                    errors.append(f"Reflection todo #{index} description must be a string.")
+        memories = reflection.get("memory_candidates", [])
+        if not isinstance(memories, list) or any(not isinstance(item, dict) for item in memories):
+            errors.append("Reflection memory_candidates must be an array of objects.")
         if reflection.get("todo_status") not in {
             "pending",
             "in_progress",

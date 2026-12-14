@@ -10,6 +10,17 @@ from typing import Any
 from ..core.errors import AgentRuntimeError, build_error
 
 
+def local_execution_budget(payload: dict[str, Any]) -> dict[str, int | None]:
+    """Validate owner-supplied local limits; omitted limits preserve old defaults."""
+    defaults = {"max_decisions": 12, "max_tool_calls": 24}
+    value = payload.get("local_execution_budget", {})
+    if not isinstance(value, dict) or set(value) - set(defaults):
+        raise ValueError("local_execution_budget only accepts max_decisions and max_tool_calls")
+    if any(limit is not None and (type(limit) is not int or limit <= 0) for limit in value.values()):
+        raise ValueError("local_execution_budget limits must be positive integers or explicit null")
+    return {**defaults, **value}
+
+
 def load_task(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute load_task at the task_schema boundary.
 
@@ -33,5 +44,6 @@ def load_task(payload: dict[str, Any]) -> dict[str, Any]:
                 details={"task_type": task_type},
             )
         )
+    local_execution_budget(payload)
     return payload
 

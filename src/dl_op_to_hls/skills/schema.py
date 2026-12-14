@@ -129,6 +129,12 @@ class SkillValidator:
             values = payload.get(field_name, [])
             if isinstance(values, list) and any(not isinstance(item, str) or not item.strip() for item in values):
                 report.errors.append(f"{field_name} must contain non-empty strings")
+        profiles = payload.get("role_playbooks", {})
+        if not isinstance(profiles, dict) or any(
+                role not in payload.get("allowed_specialists", []) or not isinstance(entries, dict)
+                or "default" not in entries or any(not isinstance(v, str) or not v.strip() for v in entries.values())
+                for role, entries in profiles.items()):
+            report.errors.append("role_playbooks need an allowed specialist and nonempty default procedure")
         examples = payload.get("examples", [])
         if isinstance(examples, list) and any(not isinstance(item, dict) for item in examples):
             report.errors.append("examples must contain objects")

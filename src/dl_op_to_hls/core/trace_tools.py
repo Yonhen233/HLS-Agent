@@ -28,6 +28,16 @@ def query_trace(arguments: dict, context: dict) -> dict:
             )
         run_dir = Path(context.get("run_dir") or "")
         trace_path = run_dir / "trace.jsonl"
+        if arguments.get('token_budget') is not None:
+            from .prompt_projection import project_payload
+            result = TraceReader(trace_path).query(str(arguments.get('view', 'decisions')), max_items=None)
+            if 'records' in result:
+                result['source_count'] = result['count']
+            projected = project_payload(result, context, 'trace_projection', int(arguments['token_budget']),
+                protected=('status','view','source_path','source_of_truth'))
+            if 'records' in projected:
+                projected['count'] = len(projected['records'])
+            return projected
         result = TraceReader(trace_path).query(
             str(arguments.get("view", "decisions")),
             max_items=min(max(int(arguments.get("max_items", 20)), 1), 100),

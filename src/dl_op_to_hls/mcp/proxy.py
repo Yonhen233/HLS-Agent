@@ -16,7 +16,7 @@ def register_mcp_proxy_tools(registry, local_specs: list[ToolSpec], client) -> N
         if manifest is None:
             continue
 
-        def handler(arguments, context, *, tool_name=local.name):
+        def handler(arguments, context, *, tool_name=local.name, timeout_seconds=local.timeout_seconds):
             """Execute handler at the proxy boundary.
 
             This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
@@ -35,7 +35,7 @@ def register_mcp_proxy_tools(registry, local_specs: list[ToolSpec], client) -> N
             return client.call_tool(
                 tool_name,
                 arguments,
-                timeout_seconds=local.timeout_seconds,
+                timeout_seconds=timeout_seconds,
                 cancellation_token=cancellation,
             )
 

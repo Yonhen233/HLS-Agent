@@ -5,6 +5,8 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
+from .process_control import cancellation_scope, check_cancelled, DeadlineCancellation, ProcessCleanupError
+
 import json
 import time
 from copy import deepcopy
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .budgets import BudgetExceededError
-from .errors import build_error
+from .errors import AgentRuntimeError, build_error
 from .json_schema import SchemaValidationError, validate_json_schema
 from .trace import stable_hash
 
@@ -42,6 +44,17 @@ class ToolSpec:
     credential_audience: str | None = None
     credential_scope: str | None = None
     alias_of: str | None = None
+    # Local primitives remain available to a scoped specialist's Tool Gateway,
+    # but cannot be scheduled as independent global DAG tasks.
+    dag_entrypoint: bool = True
+    recovery_stage: str | None = None
+    # Model projection only; canonical output and verification remain separate.
+    model_view: str = "default"
+    input_schema_factory: Callable | None = None
+
+    def schema_for(self, context):
+        """One scoped contract for the model catalog and every execution path."""
+        return self.input_schema_factory(context) if self.input_schema_factory else self.input_schema
 
 
 class ToolRegistry:
@@ -108,6 +121,10 @@ class ToolRegistry:
                 credential_audience=target.credential_audience,
                 credential_scope=target.credential_scope,
                 alias_of=target_name,
+                dag_entrypoint=target.dag_entrypoint,
+                recovery_stage=target.recovery_stage,
+                model_view=target.model_view,
+                input_schema_factory=target.input_schema_factory,
             )
         )
 
@@ -154,6 +171,17 @@ class ToolRegistry:
         requested_tool = self.get(name)
         canonical_name = requested_tool.alias_of or name
         tool = self.get(canonical_name)
+        from .memory_access import memory_tool_blocked
+        if memory_tool_blocked(canonical_name, context):
+            if context.get("hooks"):
+                context["hooks"].emit("MemoryAccessDenied", {"run_id": context.get("run_id"), "tool": canonical_name, "policy": "disabled"})
+            return {"status": "error", "error": build_error("PermissionDeniedError",
+                    "Cross-run memory is disabled by the pinned run policy.", recoverable=False, source=name).to_dict()}
+        allowed = context.get("allowed_tools")
+        canonical_allowed = {self.get(item).alias_of or item for item in allowed if item in self._tools} if allowed is not None else None
+        if canonical_allowed is not None and canonical_name not in canonical_allowed:
+            return {"status": "error", "error": build_error("PermissionDeniedError",
+                    "Tool is outside the task-scoped allowlist.", recoverable=False, source=name).to_dict()}
         hooks = context.get("hooks")
         permission_gate = context.get("permission_gate")
         run_budget = context.get("run_budget")
@@ -173,7 +201,7 @@ class ToolRegistry:
                 hooks.emit("ToolCancelled", {"run_id": run_id, "tool": name, "reason": cancellation_token.reason})
             return {"status": "interrupted", "error": error}
         try:
-            validate_json_schema(arguments, tool.input_schema, path="$.arguments")
+            validate_json_schema(arguments, tool.schema_for(context), path="$.arguments")
         except SchemaValidationError as exc:
             error = build_error(
                 "ToolSchemaError",
@@ -184,7 +212,7 @@ class ToolRegistry:
             ).to_dict()
             if hooks:
                 hooks.emit("ToolSchemaRejected", {"run_id": run_id, "tool": name, "stage": "input", "message": str(exc), "args_hash": args_hash})
-            return {"status": "error", "error": error}
+            return {"status": "error", "error": error, "effects": "none"}
         if permission_gate is not None:
             permission = permission_gate.check_tool(
                 canonical_name,
@@ -252,7 +280,8 @@ class ToolRegistry:
                 context.setdefault("evidence_receipts", []).append(cached_receipt)
             return cached
         try:
-            if run_budget is not None:
+            from .hls_wait import already_admitted, tool_admission
+            if run_budget is not None and not already_admitted(canonical_name, args_hash, context):
                 run_budget.reserve_tool_call()
         except BudgetExceededError as exc:
             error = build_error(
@@ -295,6 +324,8 @@ class ToolRegistry:
                 }
 
         attempts = max(1, int(tool.max_retries) + 1 if tool.idempotent else 1)
+        if tool.timeout_seconds is not None:
+            cancellation_token = DeadlineCancellation(cancellation_token, float(tool.timeout_seconds))
         for attempt in range(1, attempts + 1):
             if hooks:
                 hooks.emit(
@@ -306,13 +337,19 @@ class ToolRegistry:
                         "transport": "mcp" if "remote" in (tool.tags or []) else "in_process",
                         "args_hash": args_hash,
                         "attempt": attempt,
+                        "program_id": context.get("program_id"),
+                        "parent_call_id": context.get("parent_call_id"),
+                        "todo_id": context.get("todo_id"),
                     },
                 )
             try:
                 if credential_lease is not None:
                     context.setdefault("leased_credentials", {})[name] = credential_lease
                 try:
-                    result = tool.handler(arguments=arguments, context=context)
+                    with cancellation_scope(cancellation_token), tool_admission(canonical_name, args_hash, context):
+                        check_cancelled()
+                        result = tool.handler(arguments=arguments, context=context)
+                        check_cancelled()
                 finally:
                     context.get("leased_credentials", {}).pop(name, None)
                 elapsed = time.time() - started
@@ -385,6 +422,15 @@ class ToolRegistry:
                         },
                     )
                 return result
+            except ProcessCleanupError:
+                raise
+            except InterruptedError as exc:
+                if hooks:
+                    hooks.emit("ToolCancelled", {"run_id": run_id, "tool": name, "reason": str(exc)})
+                return {"status": "interrupted", "error": build_error(
+                    "UserInterruptError", str(exc), recoverable=True, source=name,
+                    suggested_action="Resume the durable session when ready.",
+                ).to_dict()}
             except SchemaValidationError as exc:
                 duration_ms = int((time.time() - started) * 1000)
                 error = build_error(
@@ -422,6 +468,10 @@ class ToolRegistry:
                     )
                 return {"status": "timeout", "error": error}
             except Exception as exc:  # pragma: no cover - defensive branch
+                if context.get("project_coordination") and isinstance(exc, AgentRuntimeError) and not exc.error.recoverable:
+                    if hooks:
+                        hooks.emit("ToolFailed", {"run_id": run_id, "tool": name, "error": exc.error.to_dict()})
+                    return {"status": "error", "error": exc.error.to_dict()}
                 duration_ms = int((time.time() - started) * 1000)
                 if attempt < attempts:
                     if hooks:

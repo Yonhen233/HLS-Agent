@@ -410,6 +410,9 @@ def _rag_hints_for_task(task: dict[str, Any], context: dict[str, Any]) -> list[d
     Returns:
         The structured value promised by the function signature.
     """
+    if "memory_context" in context:
+        from ..memory.context import project
+        return [project(item) for item in context["memory_context"]]
     rag_memory = context.get("rag_memory")
     if rag_memory is None:
         return []
@@ -467,6 +470,14 @@ def recommend_parameters(arguments: dict[str, Any], context: dict[str, Any]) -> 
         if _looks_like_sample_fixture(value):
             continue
         candidate_task = value.get("task") or {}
+        if task.get("task_type") == "operator":
+            # A useful cross-task process lesson does not authorize copying a
+            # different numeric format, device or clock into missing fields.
+            if candidate_task.get("op_type") != task.get("op_type") or candidate_task.get("dtype") != task.get("dtype"):
+                continue
+            if any((task.get("target") or {}).get(key) != (candidate_task.get("target") or {}).get(key)
+                   for key in ("part", "clock_period", "backend") if (task.get("target") or {}).get(key) is not None):
+                continue
         candidate_tokens = _task_signature(candidate_task)
         overlap = len(task_tokens.intersection(candidate_tokens))
         task_family = _task_family(task)

@@ -146,6 +146,13 @@ def retrieve_similar_experiences(arguments, context):
         return error_result(build_error("DatabaseError", str(exc), recoverable=True, source="memory.retrieve_similar_experiences"))
 
 
+def retrieve_context(arguments, context):
+    """Deliver evidence-bearing task/diagnostic memory under a token budget."""
+    return context["memory_manager"].retrieve_context(arguments["task"], failure=arguments.get("failure"),
+        token_budget=(None if arguments.get('defer_packing') and 'token_budget' not in arguments else
+                      int(arguments.get("token_budget", 2200))), identity=_identity(context))
+
+
 def retrieve_failure_cases(arguments, context):
     """Execute retrieve_failure_cases at the memory_tools boundary.
 

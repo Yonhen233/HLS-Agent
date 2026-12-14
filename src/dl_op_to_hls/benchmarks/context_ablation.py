@@ -30,6 +30,7 @@ from typing import Any, Iterable
 
 from .agent_quality_benchmark import collect_run_metrics
 from ..tools.report_parser import parse_csynth_report_file
+from ..core.process_control import run_process
 
 
 MODES = {
@@ -263,7 +264,7 @@ def _git(workspace: Path, *args: str) -> str:
     Returns:
         The structured value promised by the function signature.
     """
-    result = subprocess.run(["git", *args], cwd=workspace, capture_output=True, text=True, check=False)
+    result = run_process(["git", *args], cwd=workspace, capture_output=True, text=True, check=False)
     return result.stdout.strip() if result.returncode == 0 else "unknown"
 
 
@@ -1450,7 +1451,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     stderr = ""
                     exit_code: int | None = None
                     try:
-                        process = subprocess.run(
+                        process = run_process(
                             command, cwd=workspace, env=env, capture_output=True, text=True,
                             errors="replace", check=False, timeout=run_timeout_seconds,
                         )

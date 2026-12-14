@@ -16,8 +16,10 @@ from ..core.context_modes import ContextModeConfig
 from ..core.errors import AgentRuntimeError, build_error
 from ..core.goal_contract import CompletionGate, GoalContractBuilder, PlanCoverageValidator
 from ..core.progress import ProgressSupervisor
+from ..core.process_control import close_owned_processes
 from ..core.repair_evidence import collect_repair_evidence
 from ..memory.short_term import build_short_term_entry
+from ..memory.experience import applicability
 from ..rag.evidence import ClaimEvidenceVerifier
 from ..schemas.hls_project_schema import normalize_hls_project_task
 from ..schemas.model_schema import normalize_model_task
@@ -124,6 +126,8 @@ class PlanExecuteReactRuntime:
             state = self.execute_todos(state)
             if state.status != "interrupted":
                 state = self.finalize(state)
+        except (KeyboardInterrupt, InterruptedError) as exc:
+            self._stop_run(state, str(exc) or "User interrupted with Ctrl+C")
         except AgentRuntimeError as exc:
             state.errors.append(exc.error.to_dict())
             state.status = "failed"
@@ -148,6 +152,7 @@ class PlanExecuteReactRuntime:
                 self.context["artifact_manager"].register_file(trace_path, "trace")
                 state.artifacts["trace"] = str(trace_path)
             finalize_state(state, self.context["artifact_manager"])
+            self._record_memory_outcome(state)
             state_path = self.context["artifact_manager"].write_json("state.json", state.to_dict(), "state")
             state.artifacts["state"] = str(state_path)
             Path(state_path).write_text(json.dumps(state.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
@@ -220,6 +225,9 @@ class PlanExecuteReactRuntime:
         Returns:
             The structured value promised by the function signature.
         """
+        from ..core.memory_access import bind_memory_access
+        bind_memory_access(self.context, state)
+        self.context["record_llm_payloads"] = bool((state.task.get("recording_policy") or {}).get("llm_payloads"))
         if not state.goal_contract:
             state.goal_contract = self.goal_contract_builder.build(state.task)
         self.context["goal_contract"] = state.goal_contract
@@ -271,63 +279,46 @@ class PlanExecuteReactRuntime:
         Returns:
             The structured value promised by the function signature.
         """
-        query = f"{state.task.get('name')} {state.task.get('op_type', '')} {state.objective} reuse factor DSP Vivado HLS"
-        tool_jobs = {
-            "similar": lambda: self.executor.call("memory.retrieve_similar_experiences", {"query": query, "top_k": 5}),
-            "failures": lambda: self.executor.call("memory.retrieve_failure_cases", {"query": query, "top_k": 5}),
-            "optimization": lambda: self.executor.call("memory.retrieve_optimization_rules", {"query": query, "top_k": 5}),
-            "conversation": lambda: self.executor.call("memory.retrieve_conversation", {"query": query, "top_k": 3}),
-        }
-        scheduler = self.context.get("scheduler")
-        results = scheduler.run_independent(tool_jobs, kind="tool") if scheduler else {name: job() for name, job in tool_jobs.items()}
-        similar = results["similar"]
-        failures = results["failures"]
-        optimization = results["optimization"]
-        conversation = results["conversation"]
-        state.tool_results.extend(
-            [
-                {"tool": "memory.retrieve_similar_experiences", "result": similar},
-                {"tool": "memory.retrieve_failure_cases", "result": failures},
-                {"tool": "memory.retrieve_optimization_rules", "result": optimization},
-                {"tool": "memory.retrieve_conversation", "result": conversation},
-            ]
-        )
-        retrieved = {
-            "similar_experiences": similar.get("results", []),
-            "failure_cases": failures.get("results", []),
-            "optimization_rules": optimization.get("results", []),
-            "conversation_memories": conversation.get("results", []),
-        }
-        path = self.context["artifact_manager"].write_json("memory/retrieved_memories.json", retrieved, "memory_retrieved")
-        raw_memories = (
-            retrieved["similar_experiences"]
-            + retrieved["failure_cases"]
-            + retrieved["optimization_rules"]
-            + retrieved["conversation_memories"]
-        )
-        evidence_report = self.agent.rag_memory.evidence_grader.grade_many(
-            query,
-            raw_memories,
-            require_citation=False,
-        )
-        state.retrieved_memories = evidence_report["results"]
-        state.rag_evidence_report = evidence_report
-        state.rag_context = [
-            {
-                "id": item.get("id"),
-                "memory_type": item.get("memory_type"),
-                "summary": item.get("text", "")[:200],
-                "source": item.get("source_run_id") or item.get("id"),
-                "source_run_id": item.get("source_run_id"),
-                "citation": item.get("citation") or {"memory_id": item.get("id"), "run_id": item.get("source_run_id")},
-                "text": item.get("text", ""),
-                "metadata": item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
-                "verification": item.get("verification") if isinstance(item.get("verification"), dict) else None,
-                "evidence_grade": item.get("evidence_grade"),
-            }
-            for item in state.retrieved_memories[:10]
-        ]
+        from ..core.memory_access import memory_disabled
+        if memory_disabled(self.context):
+            state.rag_context = []
+            state.retrieved_memories = []
+            state.parameter_advice = {"status": "disabled", "reason": "Pinned run memory policy"}
+            state.rag_evidence_report = {"status": "disabled", "results": [], "rejected": []}
+            self.context["hooks"].emit("MemoryAccessSkipped", {"run_id": state.run_id, "phase": "initial", "policy": "disabled"})
+            return state
+        result = self._call_tool(state, "memory.retrieve_context", {"task": state.task, "defer_packing": True})
+        state.retrieved_memories = result.get("results", [])
+        state.rag_context = list(state.retrieved_memories)
+        state.rag_evidence_report = {"status": result.get("status"), "results": state.retrieved_memories,
+                                    "rejected": [d for d in result.get("selection", {}).get("decisions", []) if not d.get("selected")]}
+        evidence_report = state.rag_evidence_report
+        raw_memories = state.retrieved_memories
+        path = self.context["artifact_manager"].write_json("memory/retrieved_memories.json", result, "memory_retrieved")
         state.artifacts["retrieved_memories"] = str(path)
+        self.context["memory_context"] = list(state.rag_context)
+        self.context["hooks"].emit("MemoryRetrieved", {"run_id": state.run_id, "phase": "initial",
+            "memory_refs": [item["id"] for item in state.rag_context], "selection": result.get("selection"),
+            "evidence_refs": [str(path)]})
+        evolution = getattr(self.agent, "evolution_manager", None)
+        if evolution is not None:
+            candidate = getattr(self.agent, "evolution_guidance_override", None)
+            experimental = candidate is not None
+            if candidate is None:
+                candidate = evolution.get(evolution.status()["active_version"])
+            from ..memory.experience import file_digest
+            pinned_path = self.context["artifact_manager"].write_json("memory/evolution_snapshot.json", candidate, "evolution_snapshot")
+            state.release_manifest["evolution_snapshot"] = {"path": str(pinned_path), "sha256": file_digest(pinned_path)}
+            state.release_manifest["evolution_admission"] = "experimental_candidate" if experimental else "released"
+            guidance = evolution.guidance(state.task, candidate, experimental=experimental, defer_packing=True)
+            state.rag_context = guidance + state.rag_context
+            state.release_manifest["evolution"] = [item["source"] for item in guidance]
+            self.context["release_manifest"] = dict(state.release_manifest)
+            self.context["evolution_guidance"] = guidance
+            self.context["hooks"].emit("EvolutionGuidanceSelected", {
+                "run_id": state.run_id, "versions": state.release_manifest["evolution"],
+                "rule_count": len(guidance), "surface": "advisory_experience",
+                "selection": evolution.last_selection})
         evidence_path = self.context["artifact_manager"].write_json(
             "memory/rag_evidence_report.json", evidence_report, "rag_evidence_report"
         )
@@ -457,6 +448,8 @@ class PlanExecuteReactRuntime:
                 continue
             decision_before = self._decision_snapshot(state, todo)
             observation = self.execute_todo_with_react(state, todo)
+            if self._interrupt_if_requested(state):
+                break
             state = self.reflect(state, todo, observation)
             self._record_todo_decision(state, todo, observation, decision_before)
             self._update_plan_coverage(state)
@@ -650,13 +643,23 @@ class PlanExecuteReactRuntime:
                     "status": result.status,
                 },
             )
+        except (InterruptedError, KeyboardInterrupt):
+            raise
         except Exception as exc:  # pragma: no cover - defensive
-            error = build_error(
+            error = exc.error.to_dict() if isinstance(exc, AgentRuntimeError) else build_error(
                 "InvalidTaskError",
                 str(exc),
                 recoverable=True,
                 source=f"{specialist.name}.handle",
             ).to_dict()
+            if isinstance(exc, AgentRuntimeError) and todo.assigned_tool == 'project.optimize':
+                from ..core.incidents import attach_incident
+                from ..core.project_workspace import project_service
+                try:
+                    error = attach_incident(error, state, todo, project_service(self.context).accept().get('revision'))
+                except (OSError, KeyError, ValueError):
+                    # Missing scope cannot authorize resolution; preserve the cause.
+                    error.setdefault('details', {})['incident_scope_unavailable'] = True
             from ..specialists.result import SpecialistResult
 
             result = SpecialistResult(
@@ -836,7 +839,15 @@ class PlanExecuteReactRuntime:
                 if generated_file:
                     state.selected_path = "llm_candidate_path"
                     state.hls_project_dir = str(Path(generated_file).parent)
+            if state.hls_project_dir and todo.assigned_tool == "project.optimize":
+                state.selected_path = "existing_hls_project_path"
+                state.verification = None
+                state.report = None
+            elif state.hls_project_dir:
+                self._candidate_generation_completed(state, todo)
         if result.specialist_name == "VerificationSpecialist" and result.errors:
+            if self.context.get("project_coordination") and result.metrics:
+                state.report = result.metrics
             observation["error_type"] = result.errors[0].get("error_type")
             if observation["error_type"] == "VerificationFailedError":
                 observation["status"] = "completed_with_warning"
@@ -850,10 +861,12 @@ class PlanExecuteReactRuntime:
             # Re-running the same project through Vivado adds cost and can race a
             # repaired candidate, so downstream synthesis/report todos are redundant.
             self._cancel_pending_tools(
-                {"vivado.create_project", "vivado.create_vivado_project", "vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report"},
+                {"vivado.create_project", "vivado.create_vivado_project", "vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report",
+                 "verify_candidate.run", "verify.run_csim", "vivado.run_csim"},
                 "Candidate verification already produced a current-run real CSynth report; downstream todos are superseded by composite verification.",
+                preserve_after_generation=True,
             )
-            self._switch_finalization_to_terminal(state, todo.id)
+            self._switch_finalization_to_terminal(state, todo.id, self._pending_candidate_work(todo.id))
         if result.specialist_name == "OptimizationSpecialist" and result.metrics:
             state.suggestions = result.metrics.get("suggestions", state.suggestions)
             suggestions_path = self._first_artifact_path(result, "suggestions")
@@ -932,6 +945,13 @@ class PlanExecuteReactRuntime:
         """
         status = observation.get("status")
         assigned_tool = todo.assigned_tool or ""
+        if ((assigned_tool in {"verify_candidate.run", "verify.run_csim", "vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report"}
+                or todo.assigned_specialist in {"VerificationSpecialist", "VivadoSpecialist"})
+                and status in {"completed", "completed_with_warning"}
+                and (state.verification or {}).get("passed") is True
+                and (state.report or {}).get("timing", {}).get("met") is True):
+            state.telemetry.pop("memory_incident", None)
+            self.context.pop("memory_incident", None)
         if status == "completed":
             self._resolve_errors_after_success(state, todo)
         is_hls4ml_support = todo.title == "Check hls4ml support" or assigned_tool in {
@@ -1346,6 +1366,12 @@ class PlanExecuteReactRuntime:
         Returns:
             The structured value promised by the function signature.
         """
+        owner_review = bool(state.telemetry.get('project_handoff') or any(
+            error.get('error_type') == 'ProjectStagnationError' for error in state.errors))
+        if owner_review:
+            self.context['hooks'].emit('ProjectFinalizationWithoutInference', {
+                'run_id': state.run_id, 'reason': 'owner_review_required',
+                'skipped': ['suggestions', 'parameter_advice', 'memory_extraction', 'memory_promotion']})
         if not state.report:
             state.report = empty_report("missing")
         state.pipeline_status = compute_pipeline_status(state)
@@ -1381,14 +1407,20 @@ class PlanExecuteReactRuntime:
                 "memory_candidates",
             )
             state.artifacts["memory_candidates"] = str(candidates_path)
-        if not state.memory_candidates:
+        from ..core.memory_access import memory_disabled
+        coordinated = self.context.get("project_coordination") is True
+        if coordinated:
+            from .project_coordinator import ProjectCoordinator
+            coordinator = ProjectCoordinator(self, state)
+            coordinator.aux_memory('terminal_retention', coordinator.retain_experience)
+        if not coordinated and not owner_review and not state.memory_candidates and not memory_disabled(self.context):
             state_path = self._write_memory_ready_state_snapshot(state)
             state.artifacts["state"] = str(state_path)
             candidates_result = self._call_tool(state, "memory.extract_memory_candidates", {"run_id": state.run_id})
             state.memory_candidates = candidates_result.get("candidates", [])
             if candidates_result.get("path"):
                 state.artifacts["memory_candidates"] = candidates_result["path"]
-        if not state.promoted_memories:
+        if not coordinated and not owner_review and not state.promoted_memories and not memory_disabled(self.context):
             promote_result = self._call_tool(
                 state,
                 "memory.promote_to_long_term",
@@ -1397,13 +1429,13 @@ class PlanExecuteReactRuntime:
             state.promoted_memories = promote_result.get("promoted_memories", [])
             if promote_result.get("path"):
                 state.artifacts["promoted_memories"] = promote_result["path"]
-        if not state.parameter_advice:
+        if not coordinated and not owner_review and not state.parameter_advice and not memory_disabled(self.context):
             state.parameter_advice = self._call_tool(
                 state,
                 "parameter_advisor.recommend",
                 {"state": state.to_dict()},
             )
-        if not state.suggestions:
+        if not coordinated and not owner_review and not state.suggestions:
             suggestion_result = self._call_tool(
                 state,
                 "suggestion.suggest_optimization",
@@ -1435,7 +1467,7 @@ class PlanExecuteReactRuntime:
             ]
             if path
         ]
-        if artifact_paths:
+        if artifact_paths and not coordinated and not memory_disabled(self.context):
             self._call_tool(state, "rag.index_artifact", {"run_id": state.run_id, "artifact_paths": artifact_paths})
         update_status_from_todos(state)
         state.pipeline_status = compute_pipeline_status(state)
@@ -1459,6 +1491,65 @@ class PlanExecuteReactRuntime:
         self.todo_manager.save(state.run_id, self.todo_manager.todo_list)
         state.todos = self.todo_manager.todo_list.items
         return state
+
+    def _record_memory_outcome(self, state: AgentState) -> None:
+        """Persist terminal failures and link declarations to current verification."""
+        from ..core.memory_access import memory_disabled
+        if self.context.get("project_coordination"):
+            return
+        if memory_disabled(self.context):
+            self.context["hooks"].emit("MemoryAccessSkipped", {"run_id": state.run_id, "phase": "outcome", "policy": "disabled"})
+            return
+        if state.status == "interrupted":
+            return
+        from ..memory.experience import verified_state
+        root = self.context["run_dir"]
+        self.context["artifact_manager"].write_json("state.json", state.to_dict(), "state")
+        manager = self.context["memory_manager"]
+        candidates = manager.extract_memory_candidates(state.run_id)
+        # A successful MemorySpecialist already stored the card. Terminal errors
+        # can bypass that Todo, so retain their observations deterministically.
+        known = {item.get("key") for item in state.promoted_memories}
+        pending = [item for item in candidates if item.get("key") not in known
+                   and (item.get("kind") == "failure" or
+                        (item.get("kind") == "experience_card" and not state.promoted_memories))]
+        if pending:
+            saved = manager.promote_to_long_term(state.run_id, pending, self.context.get("memory_identity"))
+            state.promoted_memories.extend(saved.get("promoted_memories", []))
+        refs = []
+        independent = (state.verification or {}).get("independent_reference") or {}
+        if independent.get("path"):
+            refs.append(independent)
+        receipt = (state.report or {}).get("evidence_receipt") or {}
+        if receipt.get("evidence_assessment"):
+            refs.append(receipt["evidence_assessment"])
+        from ..memory.experience import digest
+        injected, declarations, events = set(), [], []
+        trace = root / "trace.jsonl"
+        if trace.is_file():
+            for line in trace.read_text(encoding="utf-8").splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                events.append(event)
+                if event.get("event") == "MemoryInjected" and event.get("stage") == "candidate_generation":
+                    path = Path(event.get("artifact_path") or "")
+                    if path.is_file() and root.resolve() in path.resolve().parents:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                        if digest(payload) == event.get("payload_sha256"):
+                            injected.update(str(item["id"]) for item in payload["items"])
+                            refs.append({"path": str(path), "payload_sha256": event["payload_sha256"]})
+                if event.get("event") == "MemoryUseDeclared":
+                    declarations.append({key: event.get(key) for key in ("memory_id", "decision", "candidate_revision", "declaration_only")})
+        from ..memory.design_experience import application_outcomes
+        verified = verified_state(state.to_dict(), root)
+        applications = application_outcomes(root, events, verified=verified)
+        self.context["hooks"].emit("MemoryOutcomeRecorded", {"run_id": state.run_id,
+            "memory_refs": sorted(injected), "declarations": declarations,
+            "verified_current_run": verified, "applications": applications,
+            "evidence_refs": refs, "outcome": state.status, "causal_improvement_proven": False,
+            "reputation_update": "requires_review"})
 
     def _verify_rag_claims(self, state: AgentState) -> dict[str, Any]:
         """Implement the internal _verify_rag_claims helper.
@@ -1575,24 +1666,40 @@ class PlanExecuteReactRuntime:
         """
         session_id = self.context.get("session_id") if self.context else None
         manager = self.context.get("session_manager") if self.context else None
-        if not session_id or manager is None or not manager.pause_requested(session_id):
+        token = self.context.get("cancellation_token") if self.context else None
+        if not (token and token.cancelled) and not (session_id and manager and manager.pause_requested(session_id)):
             return False
         state.status = "interrupted"
-        reason = manager.get(session_id).get("interrupt_reason") or "User requested interruption"
+        reason = token.reason if token else manager.get(session_id).get("interrupt_reason") or "User requested interruption"
+        close_owned_processes(token)
+        for client in getattr(self.agent, "_mcp_clients", []):
+            client.close()
         for todo in state.todos:
             error = todo.error or {}
-            if error.get("error_type") == "ApprovalRequiredError" or "requires explicit session approval" in str(error.get("message", "")):
+            if todo.status == "in_progress" or error.get("error_type") in {"ApprovalRequiredError", "UserInterruptError"} or "requires explicit session approval" in str(error.get("message", "")):
                 todo.status = "pending"
                 todo.error = None
                 todo.outputs = None
-        state.errors = [item for item in state.errors if item.get("error_type") != "ApprovalRequiredError"]
+        state.errors = [item for item in state.errors if item.get("error_type") not in {"ApprovalRequiredError", "UserInterruptError"}]
         self._create_session_checkpoint(state, "interrupt_boundary")
-        manager.mark_interrupted(session_id, reason)
+        if session_id and manager:
+            manager.mark_interrupted(session_id, reason)
         self.context["hooks"].emit(
             "SessionInterrupted",
             {"run_id": state.run_id, "session_id": session_id, "reason": reason},
         )
         return True
+
+    def _stop_run(self, state: AgentState, reason: str) -> None:
+        """Preserve resumable state after Ctrl+C and terminate owned tool processes."""
+        if self.session_id:
+            self.agent.session_manager.request_interrupt(self.session_id, reason)
+            self._interrupt_if_requested(state)
+        else:
+            close_owned_processes((self.context or {}).get("cancellation_token"))
+            for client in getattr(self.agent, "_mcp_clients", []):
+                client.close()
+            state.status = "interrupted"
 
     def _write_memory_ready_state_snapshot(self, state: AgentState) -> Path:
         """Implement the internal _write_memory_ready_state_snapshot helper.
@@ -1642,17 +1749,17 @@ class PlanExecuteReactRuntime:
         return bool(state.terminal_outcome == "blocked" and not terminal_todos)
 
     @staticmethod
-    def _mark_blocked(state: AgentState, reason: str, details: dict[str, Any] | None = None) -> None:
+    def _mark_blocked(state: AgentState, reason: str, details: dict[str, Any] | None = None, *, kind="capability_gate") -> None:
         """Record a capability-gate outcome without fabricating an implementation path."""
         state.selected_path = None
         state.terminal_outcome = "blocked"
         state.terminal_reason = {
-            "kind": "capability_gate",
+            "kind": kind,
             "reason": str(reason),
             "details": details or {},
         }
         if state.status not in {"failed", "interrupted"}:
-            state.status = "partial_success"
+            state.status = "partial_success" if kind == "capability_gate" else "failed"
 
     def _max_candidate_repair_attempts(self, state: AgentState) -> int:
         """Return the verification-failure budget before switching to unsupported."""
@@ -1700,7 +1807,10 @@ class PlanExecuteReactRuntime:
         """
         if state.selected_path != "llm_candidate_path":
             return False
-        if todo.assigned_tool not in {"vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report"}:
+        if todo.assigned_tool not in {"vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report",
+                                      "verify_candidate.run", "verify.run_csim"}:
+            return False
+        if observation.get("status") not in {"completed", "completed_with_warning"}:
             return False
         timing = (state.report or {}).get("timing") if isinstance(state.report, dict) else None
         if isinstance(timing, dict) and timing.get("met") is False:
@@ -1965,12 +2075,64 @@ class PlanExecuteReactRuntime:
         evidence = details.get("repair_evidence") if isinstance(details, dict) else None
         if not isinstance(evidence, dict) or evidence.get("status") != "available":
             evidence = collect_repair_evidence(error or {}, observation, todo.outputs or {})
+        evidence = dict(evidence)
+        from ..memory.experience import file_digest
+        timing = (state.report or {}).get("timing") or {}
+        if timing.get("met") is False and (state.verification or {}).get("passed") is True:
+            evidence.update(status="available", diagnosis="timing_constraint_violation", phase="csynth",
+                timing_met=False, repair_hint="Functional verification passed, but the measured timing target failed. Inspect the critical arithmetic/schedule path and revalidate timing after a bounded implementation change.",
+                measured_timing=dict(timing))
+            assessment = ((state.report or {}).get("evidence_receipt") or {}).get("evidence_assessment") or {}
+            source = Path(assessment.get("artifact_path") or "")
+            if source.is_file() and file_digest(source) == assessment.get("sha256"):
+                saved = self.context["artifact_manager"].write_text(
+                    f"repair/csynth_{assessment['sha256']}.rpt", source.read_text(encoding="utf-8", errors="replace"), "repair_report_snapshot")
+                evidence["report_evidence"] = {"path": str(saved), "sha256": file_digest(saved)}
         evidence_path = self.context["artifact_manager"].write_json(
             f"repair/repair_evidence_{todo.id}.json", evidence, "repair_evidence"
         )
         state.artifacts["repair_evidence"] = str(evidence_path)
         if isinstance(error, dict):
             error.setdefault("details", {})["repair_evidence"] = evidence
+        failure = {"error_type": (error or {}).get("error_type", "VerificationError"),
+                   "tool": todo.assigned_tool, "message": (error or {}).get("error_message") or (error or {}).get("message", ""),
+                   "diagnosis": evidence.get("diagnosis"), "diagnostic_lines": evidence.get("matched_lines", [])}
+        failure.update({key: evidence[key] for key in ("phase", "bottleneck", "timing_met") if key in evidence})
+        failure["evidence_ref"] = {"path": str(evidence_path), "sha256": file_digest(evidence_path)}
+        self.context["memory_incident"] = dict(failure)
+        state.telemetry["memory_incident"] = dict(failure)
+        self.context["hooks"].emit("FailureObservationRecorded", {"run_id": state.run_id,
+            "todo_id": todo.id, "tool": todo.assigned_tool, **failure,
+            "evidence_ref": {"path": str(evidence_path), "sha256": file_digest(evidence_path)},
+            "evidence_refs": [str(evidence_path)]})
+        from ..core.memory_access import memory_disabled
+        if memory_disabled(self.context):
+            self.context["hooks"].emit("MemoryAccessSkipped", {"run_id": state.run_id, "phase": "repair", "policy": "disabled"})
+            return {**evidence, "artifact_path": str(evidence_path)}
+        recalled = self._call_tool(state, "memory.retrieve_context", {"task": state.task, "failure": failure, "defer_packing": True})
+        from ..memory.context import select_context
+        extra = []
+        pinned = state.release_manifest.get("evolution_snapshot")
+        evolution = getattr(self.agent, "evolution_manager", None)
+        if pinned and evolution is not None:
+            if file_digest(pinned["path"]) != pinned["sha256"]:
+                raise ValueError("Pinned procedure candidate changed during the run")
+            candidate = _load_json(pinned["path"])
+            extra = evolution.guidance(state.task, candidate, failure=failure,
+                experimental=state.release_manifest.get("evolution_admission") != "released", defer_packing=True)
+            versions = sorted({item["source"] for item in extra + self.context.get("evolution_guidance", [])})
+            state.release_manifest["evolution"] = versions
+            self.context["release_manifest"] = dict(state.release_manifest)
+            self.context["evolution_guidance"] = extra
+            self.context["hooks"].emit("EvolutionGuidanceSelected", {"run_id": state.run_id, "phase": "failure",
+                "versions": versions, "rule_count": len(extra), "selection": evolution.last_selection,
+                "evidence_refs": [pinned["path"], str(evidence_path)]})
+        combined, selection = select_context(state.task, state.rag_context + recalled.get("results", []) + extra, None, failure)
+        state.rag_context = combined
+        self.context["memory_context"] = list(combined)
+        self.context["hooks"].emit("MemoryRetrieved", {"run_id": state.run_id, "phase": "failure",
+            "todo_id": todo.id, "memory_refs": [item["id"] for item in combined], "selection": selection,
+            "evidence_refs": [str(evidence_path)]})
         return {**evidence, "artifact_path": str(evidence_path)}
 
     def _append_llm_candidate_generation_retry(
@@ -2095,7 +2257,20 @@ class PlanExecuteReactRuntime:
 
         tool_name = todo.assigned_tool or ""
         error_types: set[str] = set()
-        if tool_name in {"verify_candidate.run", "verify.run_csim", "verify.compare_reference"}:
+        eligible_errors = state.errors
+        if tool_name == "project.accept":
+            from ..core.project_workspace import project_service
+            proof = project_service(self.context).accept()
+            recorded = (state.verification or {}).get("project_contract_evidence", {})
+            if not proof.get("passed") or not recorded.get("passed") or proof.get("revision") != recorded.get("revision"):
+                return
+            from ..core.incidents import resolve_incidents
+            for incident_error in resolve_incidents(state, todo, proof, recorded):
+                self.context['hooks'].emit('IncidentResolved', {'run_id':state.run_id,
+                    'todo_id':todo.id, 'incident':incident_error['incident']})
+            error_types = {"ProjectOptimizationError", "VerificationFailedError"}
+            eligible_errors = [e for e in state.errors if e.get("source") in {"project.optimize", "project.accept"}]
+        elif tool_name in {"verify_candidate.run", "verify.run_csim", "verify.compare_reference"}:
             error_types = {"VerificationFailedError", "VivadoSynthesisError"}
         elif tool_name in {"vivado.run_csim", "vivado.run_csynth", "vivado.parse_report", "vivado.parse_csynth_report"}:
             error_types = {"VivadoSynthesisError", "ReportMissingError", "ReportParseError"}
@@ -2104,7 +2279,7 @@ class PlanExecuteReactRuntime:
         if not error_types:
             return
         resolved = mark_errors_resolved(
-            state.errors,
+            eligible_errors,
             error_types=error_types,
             resolved_by_todo_id=todo.id,
             resolution=f"Recovered by successful {tool_name} execution.",
@@ -2302,9 +2477,10 @@ class PlanExecuteReactRuntime:
                     "repair_attempt": todo.inputs.get("repair_attempt", 0),
                     "repair_reason": todo.inputs.get("repair_reason"),
                     "last_error": todo.inputs.get("last_error"),
-                    "recent_errors": state.errors[-5:],
+                    "repair_evidence": self.context_builder._todo_inputs(state, todo).get("repair_evidence"),
+                    "recent_errors": state.errors,
                     "previous_candidate_dir": state.hls_project_dir,
-                    "last_report": todo.inputs.get("last_report"),
+                    "last_report": self.context_builder._report_view(todo.inputs.get("last_report")),
                     "timing": todo.inputs.get("timing"),
                     "instruction": todo.inputs.get(
                         "instruction",
@@ -2317,6 +2493,8 @@ class PlanExecuteReactRuntime:
                 {"op_spec": op_spec, "rag_context": state.rag_context, "output_dir": str(candidate_dir)},
             )
             if result.get("status") == "candidate_generated":
+                state.verification = None
+                state.report = None
                 state.selected_path = "llm_candidate_path"
                 state.hls_project_dir = str(candidate_dir)
                 self.todo_manager.mark_completed(todo.id, result)
@@ -2334,6 +2512,7 @@ class PlanExecuteReactRuntime:
                         inputs={"candidate_dir": str(candidate_dir)},
                     )
                 self._rewire_vivado_chain_after_implementation(state, verify_todo.id)
+                self._candidate_generation_completed(state, todo)
                 state.todos = self.todo_manager.todo_list.items
                 return {"status": "completed", "action": {"tool": "llm.generate_candidate"}, "observation": result}
             self.todo_manager.mark_failed(todo.id, result.get("error", {}))
@@ -2723,7 +2902,36 @@ class PlanExecuteReactRuntime:
                 return item
         return None
 
-    def _switch_finalization_to_terminal(self, state: AgentState, terminal_id: str) -> None:
+    def _pending_candidate_work(self, exclude_id: str) -> list[str]:
+        """Keep finalization behind every scheduled candidate mutation and verification."""
+        tools = {"llm.generate_candidate", "llm.generate_hls_candidate", "verify_candidate.run", "verify.run_csim"}
+        return [item.id for item in self.todo_manager.todo_list.items
+                if item.id != exclude_id and item.status in {"pending", "blocked", "in_progress"}
+                and item.assigned_tool in tools]
+
+    def _candidate_generation_completed(self, state: AgentState, todo: TodoItem) -> None:
+        """Invalidate prior evidence and require verification after the current source revision."""
+        state.verification = None
+        state.report = None
+        state.completion = {}
+        verify = next((item for item in self.todo_manager.todo_list.items
+                       if item.status in {"pending", "blocked"}
+                       and item.assigned_tool in {"verify_candidate.run", "verify.run_csim"}
+                       and todo.id in item.dependencies), None)
+        if verify is None:
+            verify = self.todo_manager.append_item(
+                title="Verify current candidate revision", description="Verify sources after the latest generation.",
+                priority=todo.priority + 1, assigned_tool="verify_candidate.run",
+                assigned_specialist="VerificationSpecialist", dependencies=[todo.id], inputs={})
+        verify.inputs = {**(verify.inputs or {}), "candidate_dir": state.hls_project_dir}
+        pending = self._pending_candidate_work(todo.id)
+        self._switch_finalization_to_terminal(state, verify.id, pending)
+        self.context["hooks"].emit("CandidateEvidenceInvalidated", {
+            "run_id": state.run_id, "todo_id": todo.id, "verification_todo_id": verify.id,
+            "reason": "candidate sources generated; prior verification cannot certify this revision"})
+
+    def _switch_finalization_to_terminal(self, state: AgentState, terminal_id: str,
+                                         additional_dependencies: list[str] | None = None) -> None:
         """Implement the internal _switch_finalization_to_terminal helper.
 
         Keep this helper focused on local normalization or calculation; callers should enforce public permission and evidence boundaries.
@@ -2738,15 +2946,15 @@ class PlanExecuteReactRuntime:
         suggest = self._first_active_tool({"suggestion.suggest_optimization", "suggestion.generate"})
         summary = self._first_active_tool({"summary.write_summary"})
         memory = self._first_active_tool({"memory.promote_to_long_term"})
-        tail_id = terminal_id
+        dependencies = list(dict.fromkeys([terminal_id, *(additional_dependencies or [])]))
         if suggest is not None:
-            self._replace_dependencies(suggest.id, [tail_id])
-            tail_id = suggest.id
+            self._replace_dependencies(suggest.id, dependencies)
+            dependencies = [suggest.id]
         if summary is not None:
-            self._replace_dependencies(summary.id, [tail_id])
-            tail_id = summary.id
+            self._replace_dependencies(summary.id, dependencies)
+            dependencies = [summary.id]
         if memory is not None:
-            self._replace_dependencies(memory.id, [tail_id])
+            self._replace_dependencies(memory.id, dependencies)
         state.todos = self.todo_manager.todo_list.items
 
     def _rewire_vivado_chain_after_implementation(self, state: AgentState, implementation_todo_id: str) -> None:
@@ -2776,7 +2984,23 @@ class PlanExecuteReactRuntime:
             terminal_id = parse.id
         self._switch_finalization_to_terminal(state, terminal_id)
 
-    def _cancel_pending_tools(self, tool_names: set[str], reason: str) -> None:
+    def _has_pending_generation_ancestor(self, item: TodoItem) -> bool:
+        """Distinguish duplicate checks from checks of a future candidate revision."""
+        by_id = {todo.id: todo for todo in self.todo_manager.todo_list.items}
+        pending, seen = list(item.dependencies), set()
+        while pending:
+            identity = pending.pop()
+            if identity in seen or identity not in by_id:
+                continue
+            seen.add(identity)
+            ancestor = by_id[identity]
+            if (ancestor.assigned_tool in {"llm.generate_candidate", "llm.generate_hls_candidate"}
+                    and ancestor.status in {"pending", "blocked", "in_progress"}):
+                return True
+            pending.extend(ancestor.dependencies)
+        return False
+
+    def _cancel_pending_tools(self, tool_names: set[str], reason: str, *, preserve_after_generation=False) -> None:
         """Implement the internal _cancel_pending_tools helper.
 
         Keep this helper focused on local normalization or calculation; callers should enforce public permission and evidence boundaries.
@@ -2790,6 +3014,8 @@ class PlanExecuteReactRuntime:
         """
         for item in self.todo_manager.todo_list.items:
             if item.status in {"pending", "blocked"} and item.assigned_tool in tool_names:
+                if preserve_after_generation and self._has_pending_generation_ancestor(item):
+                    continue
                 self.todo_manager.mark_cancelled(item.id, reason)
 
     def _compress_outputs(self, state: AgentState) -> dict[str, Any]:

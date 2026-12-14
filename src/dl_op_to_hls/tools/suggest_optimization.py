@@ -57,45 +57,20 @@ def _current_reuse_factor(state: dict[str, Any] | None) -> int | None:
 
 def _compact_optimization_state(state: dict[str, Any]) -> dict[str, Any]:
     """Expose only decision-relevant state; never send full todos/traces/tool results."""
-    task = state.get("task") if isinstance(state.get("task"), dict) else {}
-    target = task.get("target") if isinstance(task.get("target"), dict) else {}
-    optimization = task.get("optimization") if isinstance(task.get("optimization"), dict) else {}
-    hls4ml = task.get("hls4ml") if isinstance(task.get("hls4ml"), dict) else {}
     errors = state.get("errors") if isinstance(state.get("errors"), list) else []
     return {
         "run_id": state.get("run_id"),
-        "task": {
-            "task_type": task.get("task_type"),
-            "name": task.get("name"),
-            "op_type": task.get("op_type"),
-            "input_shape": task.get("input_shape"),
-            "output_shape": task.get("output_shape"),
-            "dtype": task.get("dtype"),
-            "target": {
-                "part": target.get("part"),
-                "clock_period": target.get("clock_period"),
-            },
-            "optimization": {
-                "objective": optimization.get("objective"),
-                "reuse_factor": optimization.get("reuse_factor"),
-                "pipeline_ii": optimization.get("pipeline_ii"),
-            },
-            "hls4ml": {
-                "precision": hls4ml.get("precision"),
-                "reuse_factor": hls4ml.get("reuse_factor"),
-                "strategy": hls4ml.get("strategy"),
-            },
-        },
+        "task": {"context_ref": "task"},
         "objective": state.get("objective"),
         "selected_path": state.get("selected_path"),
         "pipeline_status": state.get("pipeline_status"),
         "error_summaries": [
             {
                 "error_type": item.get("error_type"),
-                "message": str(item.get("message") or "")[:240],
+                "message": str(item.get("message") or ""),
                 "recoverable": item.get("recoverable"),
             }
-            for item in errors[-3:]
+            for item in errors
             if isinstance(item, dict)
         ],
     }
@@ -377,6 +352,16 @@ def suggest_optimization(arguments: dict[str, Any], context: dict[str, Any]) -> 
     report = arguments["report"]
     rag_context = arguments.get("rag_context", [])
     objective = arguments.get("objective") or state.get("objective")
+    budget = context.get('run_budget')
+    if state.get('status') in {'failed', 'blocked', 'interrupted'} or (budget and budget.to_dict().get('global_admission_denied')):
+        reason = 'Optional optimization advice skipped after task failure or global budget denial; preserve execution evidence for recovery.'
+        markdown = render_suggestions_markdown(report, [], objective, [reason])
+        path = _write_suggestions_markdown(context, markdown)
+        if context.get('hooks'):
+            context['hooks'].emit('OptionalModelCallSkipped', {'run_id': context.get('run_id'),
+                'tool': 'suggestion.suggest_optimization', 'reason': reason})
+        return {'status': 'skipped', 'reason': reason, 'suggestions': [], 'markdown': markdown,
+                'path': str(path) if path else None, 'llm_skipped': True}
     if (state.get("terminal_outcome") == "blocked" or state.get("selected_path") == "unsupported_path") and report.get("status") in {"missing", "skipped", "report_missing"}:
         suggestions = [
             "Optimization is not applicable yet because no synthesizable HLS implementation/report is available.",
@@ -426,7 +411,7 @@ def suggest_optimization(arguments: dict[str, Any], context: dict[str, Any]) -> 
                 }
                 for item in build_suggestions(report, rag_context, objective, state)
             ],
-            "memory_used": rag_context[:3],
+            "memory_used": rag_context,
         }
 
     if llm_client is None:
@@ -448,8 +433,9 @@ def suggest_optimization(arguments: dict[str, Any], context: dict[str, Any]) -> 
             llm_result = LLMOptimizationEngine().generate(
                 report=report,
                 objective=objective,
-                rag_context=rag_context[:3],
+                rag_context=rag_context,
                 state_summary=_compact_optimization_state(state),
+                canonical_task=state.get("task") or context.get("task") or {},
                 client=llm_client,
                 fallback=_rule_fallback,
                 allow_rule_fallback=allow_rule_fallback,

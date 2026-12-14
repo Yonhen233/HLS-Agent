@@ -155,6 +155,7 @@ SPECIALIST_REACT_DECISION_SCHEMA: dict[str, Any] = {
 }
 
 REFLECTION_DECISION_SCHEMA: dict[str, Any] = {
+    "title": "ReflectionDecision",
     "type": "object",
     "required": ["reason_summary", "decision", "todo_status", "run_status", "new_todos", "memory_candidates"],
     "properties": {
@@ -162,8 +163,22 @@ REFLECTION_DECISION_SCHEMA: dict[str, Any] = {
         "decision": {"type": "string"},
         "todo_status": {"type": "string"},
         "run_status": {"type": "string"},
-        "new_todos": {"type": "array"},
-        "memory_candidates": {"type": "array"},
+        "new_todos": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": {"type": "string", "minLength": 1},
+                    "description": {"type": "string"},
+                    "priority": {"type": "integer"},
+                    "assigned_tool": {"type": ["string", "null"]},
+                    "assigned_specialist": {"type": ["string", "null"]},
+                    "inputs": {"type": "object"},
+                },
+            },
+        },
+        "memory_candidates": {"type": "array", "items": {"type": "object"}},
     },
 }
 
@@ -199,7 +214,6 @@ MEMORY_EXPERIENCE_SELECTION_SCHEMA: dict[str, Any] = {
         "summary": {"type": "string"},
         "selected_candidates": {
             "type": "array",
-            "maxItems": 8,
             "items": {
                 "type": "object",
                 "required": ["source_index", "summary"],
@@ -220,6 +234,13 @@ CANDIDATE_GENERATION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["candidate_name", "files", "assumptions", "requires_verification"],
     "properties": {
+        "experience_decisions": {"type": "array", "items": {"type": "object",
+            "required": ["memory_id", "decision", "reason"], "properties": {
+                "memory_id": {"type": "string"}, "decision": {"type": "string", "enum": ["adopted", "rejected", "unresolved"]},
+                "reason": {"type": "string"},
+                "application": {"type": "object", "required": ["target_file", "target_snippet", "parameters", "inspections"],
+                    "properties": {"target_file": {"type": "string"}, "target_snippet": {"type": "string"},
+                        "parameters": {"type": "object"}, "inspections": {"type": "array", "items": {"type": "string"}}}}}}},
         "candidate_name": {"type": "string"},
         "files": {
             "type": "array",
@@ -273,46 +294,7 @@ CANDIDATE_GENERATION_SCHEMA: dict[str, Any] = {
 
 
 def validate_required(payload: dict[str, Any], schema: dict[str, Any]) -> None:
-    """Validate the JSON-schema subset used by Agent control-plane contracts."""
+    """Compatibility entry point for the shared structural validator."""
+    from ..core.json_schema import validate_json_schema
 
-    def validate(value: Any, node: dict[str, Any], path: str) -> None:
-        """Execute validate at the schemas boundary.
-
-        This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
-
-        Args:
-            value: Value supplied by the caller and validated by the surrounding schema.
-            node: Value supplied by the caller and validated by the surrounding schema.
-            path: Value supplied by the caller and validated by the surrounding schema.
-
-        Returns:
-            The structured value promised by the function signature.
-        """
-        expected = node.get("type")
-        allowed_types = expected if isinstance(expected, list) else [expected] if expected else []
-        type_checks = {
-            "object": lambda item: isinstance(item, dict),
-            "array": lambda item: isinstance(item, list),
-            "string": lambda item: isinstance(item, str),
-            "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
-            "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
-            "boolean": lambda item: isinstance(item, bool),
-            "null": lambda item: item is None,
-        }
-        if allowed_types and not any(type_checks[item](value) for item in allowed_types if item in type_checks):
-            raise ValueError(f"Invalid type at {path}: expected {allowed_types}, got {type(value).__name__}")
-        if "enum" in node and value not in node["enum"]:
-            raise ValueError(f"Invalid enum at {path}: {value!r} not in {node['enum']}")
-        if isinstance(value, dict):
-            for key in node.get("required", []):
-                if key not in value:
-                    raise ValueError(f"Missing required key: {path}.{key}")
-            properties = node.get("properties", {})
-            for key, child in properties.items():
-                if key in value:
-                    validate(value[key], child, f"{path}.{key}")
-        if isinstance(value, list) and isinstance(node.get("items"), dict):
-            for index, item in enumerate(value):
-                validate(item, node["items"], f"{path}[{index}]")
-
-    validate(payload, schema, "$")
+    validate_json_schema(payload, schema)

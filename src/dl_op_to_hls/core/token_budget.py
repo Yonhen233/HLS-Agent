@@ -72,63 +72,59 @@ class TokenBudgetManager:
         Returns:
             The structured value promised by the function signature.
         """
+        # Context projection must never mutate the authoritative task or pinned
+        # memory objects that the generation tool will receive independently.
+        envelope.scoped_state = copy.deepcopy(envelope.scoped_state)
+        envelope.task_summary = copy.deepcopy(envelope.task_summary)
+        envelope.retrieved_memory_refs = copy.deepcopy(envelope.retrieved_memory_refs)
         before = self.estimate_tokens(envelope.to_dict())
-        usage = {
-            "estimated_input_tokens_before": before,
-            "estimated_input_tokens": before,
-            "max_context_tokens": envelope.max_context_tokens,
-            "truncated": False,
-            "truncation_steps": [],
-        }
-        if before <= envelope.max_context_tokens:
-            envelope.constraints["token_budget"] = usage
-            return usage
+        usage = {"estimated_input_tokens_before": before, "estimated_input_tokens": 0,
+                 "max_context_tokens": envelope.max_context_tokens, "truncated": False, "truncation_steps": []}
+        envelope.constraints["token_budget"] = usage
 
+        def measure():
+            """Include the size of the accounting metadata in its own fixed point."""
+            for _ in range(5):
+                count = self.estimate_tokens(envelope.to_dict())
+                if count == usage["estimated_input_tokens"]:
+                    return count
+                usage["estimated_input_tokens"] = count
+            return self.estimate_tokens(envelope.to_dict())
+
+        if measure() <= envelope.max_context_tokens:
+            return usage
         usage["truncated"] = True
+        envelope.notes.append("Scoped text is shortened; canonical task and evidence identities are preserved.")
         self._truncate_rag_context(envelope, usage)
         self._truncate_retrieved_memories(envelope, usage)
         self._truncate_state_summary(envelope, usage)
         self._truncate_notes(envelope, usage)
+        usage["truncation_steps"].append("budgeted_text_compression")
+        flexible = {"text", "summary", "notes", "description", "instruction", "observed_patch",
+                    "message", "reason", "explanation", "matched_lines", "observed_pragmas",
+                    "observed_contract", "experience_delivery"}
 
-        after = self.estimate_tokens(envelope.to_dict())
-        if after > envelope.max_context_tokens:
-            self._truncate_generic_strings(envelope.scoped_state, max_tokens=80)
-            self._truncate_generic_strings(envelope.task_summary, max_tokens=80)
-            usage["truncation_steps"].append("generic_long_string_truncation")
-            after = self.estimate_tokens(envelope.to_dict())
+        def texts(value, path=(), field=None):
+            """Find compressible prose without touching identifiers, paths or hashes."""
+            found = []
+            entries = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else []
+            for key, child in entries:
+                name = str(key) if isinstance(value, dict) else field
+                child_path = path + (str(key),)
+                canonical = "task" in child_path or "task_summary" in child_path
+                if isinstance(child, str) and name in flexible and (not canonical or name == "description") and child:
+                    found.append((len(child), value, key))
+                elif isinstance(child, (dict, list)):
+                    found.extend(texts(child, child_path, name))
+            return found
 
-        if after > envelope.max_context_tokens:
-            self._drop_tail(envelope.retrieved_memory_refs, keep=2)
-            rag_context = envelope.scoped_state.get("rag_context")
-            if isinstance(rag_context, list):
-                self._drop_tail(rag_context, keep=2)
-            usage["truncation_steps"].append("drop_tail_memory_and_rag_refs")
-            after = self.estimate_tokens(envelope.to_dict())
-
-        if after > envelope.max_context_tokens:
-            envelope.retrieved_memory_refs = envelope.retrieved_memory_refs[:1]
-            rag_context = envelope.scoped_state.get("rag_context")
-            if isinstance(rag_context, list):
-                envelope.scoped_state["rag_context"] = rag_context[:1]
-            state_summary = envelope.scoped_state.get("state_summary")
-            if isinstance(state_summary, dict):
-                envelope.scoped_state["state_summary"] = {
-                    "run_id": state_summary.get("run_id"),
-                    "objective": state_summary.get("objective"),
-                    "selected_path": state_summary.get("selected_path"),
-                    "report": state_summary.get("report"),
-                }
-            usage["truncation_steps"].append("minimize_memory_refs_and_state_summary")
-            after = self.estimate_tokens(envelope.to_dict())
-
-        usage["estimated_input_tokens"] = after
-        envelope.constraints["token_budget"] = usage
-        if after > envelope.max_context_tokens:
-            envelope.notes.append(
-                "Context still exceeds the estimated token budget after truncation; only artifact refs and compressed summaries are included."
-            )
-        else:
-            envelope.notes.append("ContextEnvelope was truncated to fit the estimated token budget.")
+        while measure() > envelope.max_context_tokens:
+            candidates = texts(envelope.scoped_state) + texts(envelope.retrieved_memory_refs) + texts(envelope.notes, field="notes")
+            if not candidates:
+                raise ValueError(f"Context requires {measure()} estimated tokens for immutable fields; budget is {envelope.max_context_tokens}")
+            _, parent, key = max(candidates, key=lambda value: value[0])
+            value = parent[key]
+            parent[key] = self.truncate_text(value, max(0, len(value) // (2*self.chars_per_token))) if len(value) > 24 else ""
         return usage
 
     def _truncate_rag_context(self, envelope, usage: dict[str, Any]) -> None:
@@ -189,7 +185,7 @@ class TokenBudgetManager:
             return
         suggestions = state_summary.get("suggestions")
         if isinstance(suggestions, list):
-            state_summary["suggestions"] = [self.truncate_text(str(item), 80) for item in suggestions[:5]]
+            state_summary["suggestions"] = [self.truncate_text(str(item), 80) for item in suggestions]
         task = state_summary.get("task")
         if isinstance(task, dict) and "demo" in task:
             task = dict(task)
@@ -209,7 +205,7 @@ class TokenBudgetManager:
         Returns:
             The structured value promised by the function signature.
         """
-        envelope.notes = [self.truncate_text(str(item), 60) for item in envelope.notes[:5]]
+        envelope.notes = [self.truncate_text(str(item), 60) for item in envelope.notes]
         usage["truncation_steps"].append("truncate_notes")
 
     def _truncate_generic_strings(self, value: Any, max_tokens: int) -> Any:
@@ -237,21 +233,6 @@ class TokenBudgetManager:
                 else:
                     self._truncate_generic_strings(item, max_tokens)
         return value
-
-    def _drop_tail(self, items: list[Any], keep: int) -> None:
-        """Implement the internal _drop_tail helper.
-
-        Keep this helper focused on local normalization or calculation; callers should enforce public permission and evidence boundaries.
-
-        Args:
-            items: Value supplied by the caller and validated by the surrounding schema.
-            keep: Value supplied by the caller and validated by the surrounding schema.
-
-        Returns:
-            The structured value promised by the function signature.
-        """
-        if len(items) > keep:
-            del items[keep:]
 
     def _to_text(self, value: Any) -> str:
         """Implement the internal _to_text helper.

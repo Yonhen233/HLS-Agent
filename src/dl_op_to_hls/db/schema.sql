@@ -389,3 +389,20 @@ CREATE TABLE IF NOT EXISTS agent_delegation_messages (
 
 CREATE INDEX IF NOT EXISTS idx_agent_delegation_messages_correlation
 ON agent_delegation_messages(run_id, correlation_id, sequence);
+-- Evolution changes advisory experience only; immutable payloads are content addressed.
+CREATE TABLE IF NOT EXISTS evolution_candidates (
+    version TEXT PRIMARY KEY, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evolution_evaluations (
+    evaluation_id TEXT PRIMARY KEY, candidate_version TEXT NOT NULL,
+    payload_json TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evolution_route (
+    id INTEGER PRIMARY KEY CHECK (id=1), active_version TEXT, previous_version TEXT,
+    revision INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO evolution_route(id) VALUES (1);
+CREATE TABLE IF NOT EXISTS evolution_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL,
+    payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+);

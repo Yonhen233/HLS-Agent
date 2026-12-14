@@ -108,6 +108,7 @@ class TraceHook:
 
 
 DECISION_SOURCE_EVENTS = {
+    "MemoryInjected", "MemoryUseDeclared", "MemoryOutcomeRecorded", "MemoryRetrieved", "FailureObservationRecorded",
     "LLMReActDecision",
     "LLMReflectionDecision",
     "LLMReActAutoDelegated",
@@ -136,7 +137,7 @@ def _compact_json(value: Any, *, max_chars: int = 1200) -> Any:
             safe[str(key)] = _compact_json(child, max_chars=max_chars)
         return safe
     if isinstance(value, list):
-        return [_compact_json(item, max_chars=max_chars) for item in value[:20]]
+        return [_compact_json(item, max_chars=max_chars) for item in value]
     if isinstance(value, str) and len(value) > max_chars:
         return value[:max_chars] + "..."
     return value
@@ -239,7 +240,7 @@ class TraceReader:
         """
         self.path = Path(path)
 
-    def records(self, *, max_records: int = 500) -> list[dict[str, Any]]:
+    def records(self, *, max_records: int | None = 500) -> list[dict[str, Any]]:
         """Execute records at the trace boundary.
 
         This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
@@ -252,7 +253,7 @@ class TraceReader:
         """
         if not self.path.exists():
             return []
-        records: deque[dict[str, Any]] = deque(maxlen=max(1, int(max_records)))
+        records: deque[dict[str, Any]] = deque(maxlen=None if max_records is None else max(1, int(max_records)))
         with self.path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 try:
@@ -298,7 +299,7 @@ class TraceReader:
             ]
         raise ValueError(f"Unsupported trace projection: {view}")
 
-    def query(self, view: str = "decisions", *, max_items: int = 50) -> dict[str, Any]:
+    def query(self, view: str = "decisions", *, max_items: int | None = 50) -> dict[str, Any]:
         """Execute query at the trace boundary.
 
         This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
@@ -310,8 +311,12 @@ class TraceReader:
         Returns:
             The structured value promised by the function signature.
         """
-        records = self.records(max_records=max(500, max_items * 10))
+        records = self.records(max_records=None if max_items is None else max(500, max_items * 10))
         if view == "memory_context":
+            if max_items is None:
+                return {'status': 'success', 'view': view, 'source_path': str(self.path),
+                    **{key: self._project(records, key) for key in ('decision_ledger','todo_history','failures','evidence')},
+                    'source_of_truth': 'trace.jsonl'}
             limit = max(1, int(max_items))
             return {
                 "status": "success",
@@ -324,6 +329,9 @@ class TraceReader:
                 "source_of_truth": "trace.jsonl",
             }
         projected = self._project(records, view)
+        if max_items is None:
+            return {'status':'success','view':view,'source_path':str(self.path),'records':projected,
+                    'count':len(projected),'source_of_truth':'trace.jsonl'}
         return {
             "status": "success",
             "view": view,

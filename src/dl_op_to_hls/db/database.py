@@ -9,6 +9,17 @@ import sqlite3
 from pathlib import Path
 
 
+class ClosingConnection(sqlite3.Connection):
+    """Commit/rollback and close scoped SQLite handles, including on Windows."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        """Release the file handle after the transaction context has finished."""
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class Database:
     """Coordinate Database within the database boundary.
 
@@ -40,7 +51,7 @@ class Database:
             The structured value promised by the function signature.
         """
         schema_sql = self.schema_path.read_text(encoding="utf-8")
-        with sqlite3.connect(self.db_path) as connection:
+        with sqlite3.connect(self.db_path, factory=ClosingConnection) as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=5000")
@@ -89,7 +100,7 @@ class Database:
         Returns:
             The structured value promised by the function signature.
         """
-        connection = sqlite3.connect(self.db_path, timeout=5.0)
+        connection = sqlite3.connect(self.db_path, timeout=5.0, factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=5000")
