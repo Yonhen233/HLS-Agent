@@ -261,6 +261,8 @@ class MainAgent:
         """
         from ..core.project_workspace import register_project_tools
         register_project_tools(self.registry)
+        from ..core.project_inbox import register_inbox_tools
+        register_inbox_tools(self.registry)
         from ..core.observation_store import register_observation_tools
         register_observation_tools(self.registry)
         result_schema = simple_schema({"status": {"type": "string"}}, ["status"])
@@ -826,6 +828,10 @@ class MainAgent:
                 self.release_manager.status(component_type, name)
             except KeyError:
                 self.release_manager.set_baseline(component_type, name, version)
+            else:
+                if (component_type, name, version) == ("skill", "project_optimization_flow", "8.0.0"):
+                    # New runs use DAG scheduling. Checkpoints restore their pinned Skill separately.
+                    self.release_manager.set_baseline(component_type, name, version, upgrade_from="7.0.0")
 
     def make_run_id(self, task: dict[str, Any]) -> str:
         """Execute make_run_id at the agent boundary.

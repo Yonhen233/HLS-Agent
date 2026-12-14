@@ -21,12 +21,17 @@ class ProjectCommitMixin:
             raise ValueError('Uninstalled command source revision changed')
         choice, prepared = payload['choice'], payload['prepared']
         action, command_id = choice['action'], payload['id']
+        if 'dag_node_epochs' in prepared:
+            self.board['dag_node_epochs'] = deepcopy(prepared['dag_node_epochs'])
         if 'plan_update' in choice:
             if self.board.get('plan') != choice['plan_update']:
                 self.board['plan_version'] = self.board.get('plan_version', 0) + 1
                 self.emit('ProjectPlanRevised', {'command_id': command_id, 'revision': payload['revision'],
                                                 'plan_version': self.board['plan_version']})
             self.board['plan'] = deepcopy(choice['plan_update'])
+            for node_id in prepared.get('cancelled_work', []):
+                entry = self.board['scheduled_work'].pop(node_id)
+                self.emit('ProjectScheduledWorkCancelled', {'node': node_id, 'schedule_id': entry['id']})
             milestones = choice['plan_update']['milestones']
             self.state.plan = [node['goal'] for node in milestones] if self.board.get('milestone_dag') else list(milestones)
         assignment = None
@@ -46,6 +51,11 @@ class ProjectCommitMixin:
             self.board.update(active_todo=todo.id, stage='dispatch', accepted_direction=self.direction(choice))
             self.emit('ProjectAssignmentAccepted', {'assignment_id': todo.id,
                 'assignment_sha256': prepared['contract']['sha256'], 'contract': prepared['contract']})
+        elif action == 'schedule':
+            self.board.setdefault('scheduled_work', {}).update(deepcopy(prepared['scheduled_work']))
+            self.board['stage'] = 'schedule'
+            self.emit('ProjectDAGWorkScheduled', {'command_id': command_id,
+                      'nodes': list(prepared['scheduled_work']), 'max_workers': self.board['dag_parallelism']})
         elif action == 'read':
             self.board['query_result'] = prepared['query_result']
         elif action in {'continue_work', 'return_work'}:
@@ -77,7 +87,7 @@ class ProjectCommitMixin:
         self.board.pop('pending_decision', None)
         self.board.pop('command_feedback', None)
         self.board.update(state_version=payload['version'], reason=choice['reason'], last_decision=choice)
-        if action in {'delegate', 'continue_work', 'return_work'}:
+        if action in {'delegate', 'schedule', 'continue_work', 'return_work'}:
             count = self.board.get('substantive_decisions', 0) + 1
             self.board['substantive_decisions'] = count
             if count == 1:
@@ -99,6 +109,8 @@ class ProjectCommitMixin:
         # runs until this returns. Unknown job effects remain in their own journals.
         self.checkpoint('project_command_accepted')
         self.command_log.effect(record, 'installed')
+        if 'dag_node_epochs' in prepared:
+            self.deliver_dag_results()
         self.complete_terminal_command(record)
 
     def complete_terminal_command(self, record):

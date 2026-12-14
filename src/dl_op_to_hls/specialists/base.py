@@ -372,6 +372,8 @@ class BaseSpecialist(ABC):
         """
         artifact_manager = self.runtime_context.get("artifact_manager")
         relative_dir = f"specialists/{_snake_name(self.name)}"
+        if self.runtime_context.get('dag_readonly_worker'):
+            relative_dir += '/dag/' + hashlib.sha256(envelope.todo_id.encode()).hexdigest()[:24]
         summary_payload = result.to_dict()
         if artifact_manager:
             # The compatibility files below represent the latest result only.

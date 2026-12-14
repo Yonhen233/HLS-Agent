@@ -88,7 +88,8 @@ class ReleaseManager:
             connection.commit()
         return {"component_type": component_type, "name": name, "version": version, "config": config}
 
-    def set_baseline(self, component_type: str, name: str, version: str) -> dict[str, Any]:
+    def set_baseline(self, component_type: str, name: str, version: str, *,
+                     upgrade_from: str | None = None) -> dict[str, Any]:
         """Execute set_baseline at the release_governance boundary.
 
         This callable keeps structured inputs and outputs at a stable boundary so the surrounding Agent Harness can trace, validate, and recover the operation.
@@ -105,6 +106,14 @@ class ReleaseManager:
         now = _now()
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if upgrade_from is not None:
+                route = connection.execute(
+                    "SELECT * FROM release_routes WHERE component_type=? AND component_name=?",
+                    (component_type, name),
+                ).fetchone()
+                if (route is None or route["baseline_version"] != upgrade_from
+                        or route["candidate_version"] is not None or route["status"] != "stable"):
+                    return dict(route) if route is not None else {}
             connection.execute(
                 "UPDATE agent_releases SET status='registered', updated_at=? WHERE component_type=? AND component_name=? AND status='baseline'",
                 (now, component_type, name),

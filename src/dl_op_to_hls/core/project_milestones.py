@@ -59,13 +59,19 @@ def validate_update(plan, previous, completed, active):
     return nodes
 
 
-def view(plan, completed, active):
+def view(plan, completed, active, queued=None):
     milestones = []
     for node in plan.get('milestones', []):
         identifier = node['id']
         missing = [dep for dep in node['depends_on'] if dep not in completed]
+        entry = (queued or {}).get(identifier, {})
         status = ('completed' if identifier in completed else 'active' if identifier == active
-                  else 'waiting' if missing else 'ready')
-        milestones.append({**node, 'status': status, 'waiting_for': missing,
-                           **({'result': completed[identifier]} if identifier in completed else {})})
+                  or entry.get('status') == 'running' else 'blocked' if entry.get('status') == 'blocked'
+                  else 'waiting' if missing else 'queued' if entry.get('status') == 'queued' else 'ready')
+        item = {**node, 'status': status, 'waiting_for': missing}
+        if status == 'completed':
+            item['result'] = completed[identifier]
+        if status == 'blocked' and entry.get('reason'):
+            item['blocked_reason'] = entry['reason']
+        milestones.append(item)
     return {**plan, 'milestones': milestones}

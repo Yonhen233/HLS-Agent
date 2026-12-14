@@ -45,9 +45,9 @@ def scheduled_hls(on_wait, run_independent, on_ready, on_progress=None):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hls-completion") as pool:
             done = pool.submit(store.wait, job_id, cancellation_token=cancellation)
             try:
-                while not done.done() and run_independent():
-                    pass
                 while True:
+                    while not done.done() and run_independent():
+                        pass
                     try:
                         result = done.result(timeout=2)
                         break

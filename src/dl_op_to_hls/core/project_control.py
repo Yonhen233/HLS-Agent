@@ -25,7 +25,7 @@ def object_schema(properties, required=()):
             "properties": properties, "required": list(required)}
 
 
-def command_schema(available=None, *, milestone_dag=False):
+def command_schema(available=None, *, milestone_dag=False, parallel_dag=False):
     from .project_work import assignment_schema
     text = lambda size: {"type": "string", "minLength": 1, "maxLength": size}
     assignment = assignment_schema()
@@ -56,6 +56,10 @@ def command_schema(available=None, *, milestone_dag=False):
             'background_reads': {'type': 'array', 'maxItems': 8, 'items': QUERY_SCHEMA,
                 'description': 'Issued immutable evidence reads to run during HLS wait, or at the next settled boundary.'}},
             ['assignment', 'milestone_id'])
+    if parallel_dag:
+        commands['schedule'] = ({'assignments': {'type': 'array', 'minItems': 1, 'maxItems': 64,
+            'items': object_schema({'milestone_id': text(48), 'assignment': assignment},
+                                   ['milestone_id', 'assignment'])}}, ['assignments'])
     return {"title": "TodoPlanDecision", "x-inference-role": "planning", "oneOf": [
         object_schema({**common, "action": {"const": action}, **properties},
                       ["action", "reason", *required])

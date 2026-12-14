@@ -175,6 +175,7 @@ class ToolProgramLoop:
             getattr(getattr(self.client, 'config', None), 'output_limit_field', 'max_tokens'))
         identity['context_allocation'] = allocation
         coordinated = self.context.get("project_coordination") is True
+        isolated_reader = self.context.get('dag_readonly_worker') is True
         experiment = ((inputs or {}).get("assignment", {}).get("inputs", {}).get("experiment")
                       if coordinated else None)
         local_work_enabled = coordinated and 'project.experiment' in self.allowed_tools
@@ -204,7 +205,7 @@ class ToolProgramLoop:
         project_identity = hashlib.sha256(json.dumps((inputs or {}).get('project'), sort_keys=True).encode()).hexdigest() if (inputs or {}).get('project') and 'project.read' in self.allowed_tools else None
         state['project_identity'] = project_identity
         assignment_inputs = (inputs or {}).get('assignment', {}).get('inputs', {})
-        if project_identity and not journal_path.exists():
+        if project_identity and not isolated_reader and not journal_path.exists():
             handoff = load_handoff(self.context['run_dir'], project_identity)
             if assignment_inputs.get('context_mode') == 'new':
                 # History/facts remain; only the expert's conversational assumptions reset.
@@ -241,7 +242,7 @@ class ToolProgramLoop:
             temp = journal_path.with_suffix(".tmp")
             temp.write_text(json.dumps(state), encoding="utf-8")
             temp.replace(journal_path)
-            if project_identity:
+            if project_identity and not isolated_reader:
                 save_handoff(self.context['run_dir'], project_identity, state['source_working_set'],
                              state['continuity'], self.context.get('todo_id'), state['experiments'], state.get('read_progress'))
 
@@ -320,7 +321,7 @@ class ToolProgramLoop:
                 result['local_work'] = local_work().view()
                 if result.get('assignment_result'):
                     result['assignment_result']['local_work'] = result['local_work']
-            if status == 'stagnation_yielded':
+            if status == 'stagnation_yielded' and not isolated_reader:
                 path = Path(self.context['run_dir']) / 'project_handoff.json'
                 packet = {'status':'owner_review_required', 'automatic_resume_allowed':False,
                     'todo_id':self.context.get('todo_id'), 'journal_path':str(journal_path),
@@ -434,6 +435,9 @@ class ToolProgramLoop:
             schema = {**DECISION_SCHEMA, 'properties': {**DECISION_SCHEMA['properties'],
                 'action': {'type':'string', 'enum':['call_tool','finish']}}}
         while self.max_turns is None or state["turn"] <= self.max_turns:
+            if isolated_reader and not state['pending']:
+                from ..core.process_control import check_cancelled
+                check_cancelled(self.context.get('cancellation_token'))
             turn = state["turn"]
             operation_id = f"{task_key}:{fingerprint}:{turn}:{state.get('decision_regenerations', 0)}:{state.get('admission_revisions', 0)}"
             from ..core.operations import native_operation_exists

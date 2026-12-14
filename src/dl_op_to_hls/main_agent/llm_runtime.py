@@ -449,7 +449,8 @@ class LLMFirstRuntime(PlanExecuteReactRuntime):
             self.context["project_coordination"] = True
             self.specialist_router = self._build_router()
             state.telemetry["project_coordination"] = {"policy": dict(PROJECT_POLICY), "stage": "decide",
-                "review_due": "initial_plan", "round": 0, "results": [], "milestone_dag": True}
+                "review_due": "initial_plan", "round": 0, "results": [], "milestone_dag": True,
+                "parallel_dag": 'agent.inbox' in self.skill_registry.get('project_optimization_flow').allowed_tools}
         state.artifacts["run_dir"] = str(self.context["run_dir"])
         state.artifacts["telemetry"] = state.telemetry["path"]
         self._initialize_governance(state)

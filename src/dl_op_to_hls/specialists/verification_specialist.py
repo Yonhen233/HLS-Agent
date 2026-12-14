@@ -135,6 +135,7 @@ class VerificationSpecialist(BaseSpecialist):
     def _accept_project(self, envelope, tool_registry, permission_gate):
         from ..core.errors import build_error
         checks_run = []
+        inbox = self.runtime_context.get('project_inbox')
         assignment = envelope.scoped_state.get('todo_inputs', {})
         stage_only = assignment.get('stage', 'csim') if assignment.get('intent') == 'stage_check' else None
         if self.runtime_context.get("project_coordination"):
@@ -200,10 +201,15 @@ class VerificationSpecialist(BaseSpecialist):
                 goal_scope='stage_check' if stage_only else 'independent_acceptance')
             # Verification is deterministic receipt evaluation: do not invent an authored note.
             report['assignment_result']['summary_freshness'] = 'not_applicable'
+        inbox_observations = []
+        if inbox is not None and 'agent.inbox' in envelope.allowed_tools:
+            # The deterministic verifier records peer context separately from its acceptance proof.
+            inbox_observations.append({'tool': 'agent.inbox', 'result': self._call_tool(
+                'agent.inbox', {}, envelope, tool_registry, permission_gate)})
         result = SpecialistResult(specialist_name=self.name, todo_id=envelope.todo_id,
             status="success" if passed or stage_passed else "failed", summary=(f"Independent {stage_only} stage completed; final acceptance remains separate." if stage_passed else
                 "Current project revision independently accepted." if passed else "Current project revision lacks valid acceptance evidence."),
-            observations=[*checks_run, {"tool": "project.accept", "result": proof}], metrics=report,
+            observations=[*checks_run, {"tool": "project.accept", "result": proof}, *inbox_observations], metrics=report,
             verification={"status": "verified" if passed else "failed", "passed": passed,
                           "scope": 'stage_check' if stage_only else 'acceptance', "stage": stage_only,
                           "mode": "pinned_project_testbench", "csim_executed": bool(proof.get("csim", {}).get("artifacts")),

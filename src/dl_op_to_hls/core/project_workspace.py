@@ -33,6 +33,22 @@ def save_json(path, value):
     temp.replace(path)
 
 
+def read_source_range(source, path, start, end):
+    if not 1 <= start <= end or end - start >= 400:
+        raise ValueError("Read at most 400 lines with 1-based inclusive ranges")
+    data = source.read_bytes()
+    selected = data.decode("utf-8").splitlines()[start - 1:end]
+    lines, size = [], 0
+    for line in selected:
+        if size + len(line) + bool(lines) > 24000:
+            break
+        size += len(line) + bool(lines)
+        lines.append(line)
+    return {"status": "success", "path": path, "sha256": hashlib.sha256(data).hexdigest(),
+            "start": start, "end": start + len(lines) - 1, "content": "\n".join(lines),
+            "truncated": len(lines) < len(selected)}
+
+
 def read_metrics(path):
     root = ET.parse(path).getroot()
     def number(query):
@@ -198,20 +214,7 @@ class ProjectWorkspace:
             "acceptance_contract": request.get("compiled_requirements") or {"scope": "legacy_limits_only"}}
 
     def read(self, path, start=1, end=400):
-        source = self._path(path)
-        if not 1 <= start <= end or end - start >= 400:
-            raise ValueError("Read at most 400 lines with 1-based inclusive ranges")
-        selected = source.read_text(encoding="utf-8").splitlines()[start - 1:end]
-        lines, size = [], 0
-        for line in selected:
-            if size + len(line) + bool(lines) > 24000:
-                break
-            size += len(line) + bool(lines)
-            lines.append(line)
-        content = "\n".join(lines)
-        return {"status": "success", "path": path, "sha256": file_hash(source),
-                "start": start, "end": start+len(lines)-1, "content": content,
-                "truncated": len(lines) < len(selected)}
+        return read_source_range(self._path(path), path, start, end)
 
     def patch(self, path, expected_sha256, before=None, after=None, *, edits=None, task_id=None):
         """Atomically apply nonoverlapping spans against ONE pinned base file.

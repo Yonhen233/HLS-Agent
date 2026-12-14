@@ -33,6 +33,7 @@ from ..llm.decision_codec import ProposalValidationError
 
 from ..core.project_control import (command_schema, CommandRejected, bind_assignment, blocked_result,
     validate_binding, validate_result, assignment_result)
+from .project_scheduler import ProjectSchedulerMixin
 from .todo import TodoItem
 SCHEMA = command_schema()
 
@@ -42,7 +43,7 @@ def applies(task):
     return task.get("task_type") == "hls_project" and bool(task.get("project_contract")) and not task.get("capability_boundary")
 
 
-class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
+class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin, ProjectSchedulerMixin):
     """Own the plan, role boundaries and durable transitions for one project."""
     def __init__(self, runtime, state):
         """Attach the scheduler to the checkpointed board and the pinned project."""
@@ -63,6 +64,7 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
         self.board.setdefault("assignments", {})
         self.board.setdefault("commands", [])
         self.board.setdefault('state_version', 0)
+        self.init_scheduler()
         self.command_log = CommandLog(self.context)
         for record in self.command_log.pending(self.board['state_version']):
             self.install_command(record)
@@ -115,7 +117,8 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
             raise ValueError("Build evidence integrity failed; preserve the original revision for owner review")
         pending = self.board.get("plan", {})
         if self.board.get('milestone_dag'):
-            pending = project_milestones.view(pending, *project_milestones.outcomes(self.board))
+            pending = project_milestones.view(pending, *project_milestones.outcomes(self.board),
+                                              self.board.get('scheduled_work'))
         retained = retained_candidate(self.service)
         history_access = planner_history(self.board, self.context)
         history_access.pop('recent', None)  # The immutable source is shared, not inlined twice.
@@ -335,9 +338,10 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                 'private_reference_and_inputs_readable': False,
                 'meaning': 'Codegen may read/edit/test and run local experiments within its profile. Verification is independent.'}
 
-    def prepare_delegate(self, proposal, command_id, has_plan=False, *, milestone_id=None, dependencies=()):
+    def prepare_delegate(self, proposal, command_id, has_plan=False, *, milestone_id=None, dependencies=(),
+                         node_epoch=None, scheduled=False):
         """Compile and bind exactly the planner's assignment; never select queued work."""
-        if self.board.get('active_todo'):
+        if self.board.get('active_todo') and not (scheduled and proposal['profile'] == 'readonly'):
             raise CommandRejected('An assignment still has unfinished effects')
         if not (self.board.get('plan') or has_plan):
             raise CommandRejected('Supply the initial strategy as plan_update with this assignment')
@@ -348,6 +352,30 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
         if milestone_id is not None:
             spec['plan_milestone_id'] = milestone_id
         verification = intent in {'stage_check', 'acceptance'}
+        if node_epoch is not None:
+            spec['dag_node_epoch'] = node_epoch
+            if scheduled and intent == 'investigation':
+                proof = self.service.accept()
+                if proof['revision'] != spec['source_revision']:
+                    raise ValueError('Reader source changed before its snapshot was pinned')
+                snapshot_sha = digest(proof)
+                directory = Path(self.context['run_dir']) / 'project_reader_evidence'
+                directory.mkdir(exist_ok=True)
+                path = directory / (snapshot_sha + '.json')
+                if not path.exists():
+                    save_json(path, proof)
+                spec['reader_evidence_sha256'] = snapshot_sha
+            # Working-source verification must agree with its direct implementation receipts.
+            # An explicitly selected candidate or branch is pinned by assignment_inputs instead.
+            if verification and proposal['source']['kind'] == 'working':
+                revisions = set()
+                for dependency in dependencies:
+                    row = self.board['assignments'][dependency]
+                    if row['contract']['intent'] in {'implementation', 'stage_check', 'acceptance'}:
+                        revisions.add(row['result']['revision'])
+                if revisions and revisions != {spec['source_revision']}:
+                    raise CommandRejected('Verification source differs from its predecessor evidence. '
+                                          'Select the intended measured candidate or revise the dependencies.')
         role = 'VerificationSpecialist' if verification else 'CodegenSpecialist'
         tool = 'project.accept' if verification else 'project.optimize'
         identifier = 'assignment_' + command_id[:24]
@@ -389,7 +417,10 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
         available = (['continue_work', 'return_work', 'read', 'handoff'] if view.get('active_assignment')
                      else ['delegate', 'read', 'handoff'] + (['finish'] if view['independently_verified'] else []))
         milestone_dag = bool(self.board.get('milestone_dag'))
-        decision_schema = command_schema(available, milestone_dag=milestone_dag)
+        parallel = bool(self.board.get('parallel_dag'))
+        if parallel and not view.get('active_assignment'):
+            available.insert(0, 'schedule')
+        decision_schema = command_schema(available, milestone_dag=milestone_dag, parallel_dag=parallel)
         view['available_commands'] = available
         feedback = self.feedback_view()
         if feedback:
@@ -406,15 +437,19 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
             "Supply optional plan_update (strategy/milestones) WITH an action; no standalone set_plan command exists. "
             "On the first delegate include plan_update. " + (
                 "Plan meaningful goals as milestones with a stable id, goal and depends_on IDs. "
-                "Delegate a ready milestone by milestone_id and copy its goal exactly into the assignment. "
+                "Copy each milestone goal exactly into its assignment. "
                 "You may add, replace or remove pending milestones as evidence changes. Send the full updated graph, "
                 "preserve active and completed nodes verbatim, and use only the declared milestone fields. "
                 "Every remaining milestone must complete before finish. You may put independent immutable evidence reads "
                 "in delegate.background_reads to collect while an HLS job runs. " if milestone_dag else
                 "Later update the plan when strategy changes. "
             ) +
-            "delegate binds and starts exactly ONE assignment; "
-            "there is no ready queue and no separate dispatch or replace. Select explicit profile, goal, source, return_conditions "
+            ("Use schedule with assignments [{milestone_id,assignment}] to authorize several DAG nodes at once. "
+             "The Scheduler runs only dependency-ready jobs, including downstream work once its predecessors return "
+             "qualifying evidence. Independent readonly investigations can overlap each other, Codegen or Verification. "
+             "Use delegate for one ready milestone. Replan only after the current scheduled executions settle. "
+             if parallel else "delegate binds and starts exactly one ready assignment. ") +
+            "Select explicit profile, goal, source, return_conditions "
             "and context {mode:new} or {mode:resume,assignment_id:<returned Codegen ID>}. "
             "profile codegen allows continuous reading, editing, local experiments and self-checks. readonly allows investigation only. verification independently accepts a candidate; stage_verification checks one explicit stage. Use work_capabilities for tools, public files and observable quantities. "
             "A returned assignment is not a passing technical stage. Independent current-revision acceptance is required for finish, "
@@ -483,7 +518,8 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
 
     def prepare_command(self, choice, command_id):
         milestone_dag = bool(self.board.get('milestone_dag'))
-        validate_json_schema(choice, command_schema(milestone_dag=True) if milestone_dag else SCHEMA)
+        parallel = bool(self.board.get('parallel_dag'))
+        validate_json_schema(choice, command_schema(milestone_dag=True, parallel_dag=parallel) if milestone_dag else SCHEMA)
         action = choice['action']
         active = self.board.get('active_todo')
         row = self.board['assignments'].get(active, {})
@@ -512,6 +548,8 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                 nodes = project_milestones.validate_update(plan, prior_plan, completed, running) if plan else {}
             except ValueError as error:
                 raise CommandRejected(str(error), category='invalid_milestone_dag') from error
+            if parallel:
+                self.prepare_schedule(choice, command_id, nodes, completed, prepared)
             if action == 'delegate':
                 milestone_id = choice['milestone_id']
                 node = nodes.get(milestone_id)
@@ -524,7 +562,9 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                 raise CommandRejected('Finish requires every milestone in the final plan to be complete')
         if action == 'delegate':
             binding = {'milestone_id': milestone_id, 'dependencies': dependencies} if milestone_dag else {}
-            prepared = self.prepare_delegate(choice['assignment'], command_id, bool(choice.get('plan_update')), **binding)
+            if parallel:
+                binding['node_epoch'] = prepared['dag_node_epochs'][milestone_id]
+            prepared.update(self.prepare_delegate(choice['assignment'], command_id, bool(choice.get('plan_update')), **binding))
         try:
             if action == 'read':
                 prepared['query_result'] = read_planner_source(self.context, choice['query'])
@@ -616,7 +656,21 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                 self.board['job_progress'] = status
                 self.emit('ProjectHLSProgress', {**job, **status, 'revision': self.service.revision()})
                 self.checkpoint('hls_progress_observed')
-        with scheduled_hls(waiting, self.independent, ready, progress):
+        from contextlib import contextmanager
+        @contextmanager
+        def assignment_context():
+            inbox = self.inbox_for(todo)
+            if inbox is not None:
+                self.context['project_inbox'] = inbox
+            try:
+                yield
+            finally:
+                self.context.pop('project_inbox', None)
+
+        def hls_independent():
+            return self.service_readers_during_writer() or self.independent()
+
+        with assignment_context(), scheduled_hls(waiting, hls_independent, ready, progress):
             if todo.assigned_tool == "task.validate_schema":
                 result = self.validate_task(todo)
             elif todo.assigned_tool in {"project.optimize", "project.accept"}:
@@ -663,9 +717,16 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                 raise ValueError("Diagnostic journal and committed receipts disagree")
             self.service.restore_diagnostic(baseline, todo.id, events)
         self.board.pop("waiting", None)
-        if todo.status == "completed":
+        self.commit_assignment_return(todo, result, self.service.accept())
+
+    def commit_assignment_return(self, todo, result, proof, *, readonly=False):
+        """Merge a settled specialist return and release only its DAG node."""
+        row = self.board['assignments'][todo.id]
+        specialist = todo.specialist_result or {}
+        local = next((item.get('result', {}) for item in specialist.get('observations', [])
+                      if item.get('tool') == 'project.optimize'), {})
+        if not readonly and todo.status == "completed":
             self.runtime._resolve_errors_after_success(self.state, todo)
-        proof = self.service.accept()
         last = {"todo": todo.id, "goal": todo.description, "phase": todo.inputs.get("milestone") or todo.assigned_tool,
                 "status": result["status"], "summary": str(specialist.get("summary") or result["status"])[:1200],
                 "revision": proof["revision"], "functional": proof["csim"].get("passed"),
@@ -696,15 +757,28 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
             packet = blocked_result(row['contract'], self.context['run_dir'], proof['revision'],
                 'expert_failed_before_return', {'specialist_errors': specialist.get('errors', []), 'outputs': todo.outputs})
         validate_result(row['contract'], packet, run_dir=self.context['run_dir'])
+        if readonly and packet['revision'] != todo.inputs['source_revision']:
+            raise ValueError('Readonly DAG return belongs to another source revision')
         row.update(result=packet, lifecycle=packet['lifecycle'])
-        self.board.pop('active_todo', None)
+        if self.board.get('active_todo') == todo.id:
+            self.board.pop('active_todo')
         last.update(assignment_result=packet, goal_evidence_met=packet['goal_evidence_met'])
         if todo.inputs.get('plan_milestone_id'):
-            last['milestone_id'] = todo.inputs['plan_milestone_id']
+            node = todo.inputs['plan_milestone_id']
+            last.update(milestone_id=node, dag_node_epoch=todo.inputs.get('dag_node_epoch'),
+                        milestone_sha256=digest(self.dag_nodes()[node]))
+            entry = self.board.get('scheduled_work', {}).get(node)
+            if entry and entry.get('assignment_id') == todo.id:
+                entry['status'] = 'completed' if project_milestones.completion_basis(packet) else 'blocked'
+                if entry['status'] == 'blocked':
+                    entry['reason'] = packet.get('return_reason')
         todo.outputs = {**(todo.outputs or {}), 'assignment_result': packet}
         history = self.board["results"]
         history.append(last)
-        self.board.update(round=self.board["round"] + 1, stage="decide")
+        self.board['round'] += 1
+        if self.board['stage'] == 'dispatch':
+            self.board['stage'] = 'schedule' if any(row['status'] == 'queued'
+                for row in self.board.get('scheduled_work', {}).values()) else 'decide'
         self.emit("ProjectAssignmentReturned", last)
         errors = specialist.get("errors") or ([todo.error] if todo.error else [])
         if packet["lifecycle"] == "blocked_owner" or (Path(self.context["run_dir"]) / "project_handoff.json").exists() or any(
@@ -713,6 +787,8 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
             self.handoff("Assignment requires owner review")
             return
         self.checkpoint("project_assignment_returned")
+        if self.board.get('parallel_dag'):
+            self.deliver_dag_results()
 
     def run(self):
         """Resume the persisted control state and stop on completion or handoff."""
@@ -727,6 +803,7 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
             self.close_reviews()
             return self.state
         try:
+            self.deliver_dag_results()
             while self.board["stage"] != "closed":
                 if self.runtime._interrupt_if_requested(self.state):
                     break
@@ -736,8 +813,14 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                         if self.independent():
                             continue
                         self.decide()
+                    elif self.board['stage'] == 'schedule':
+                        self.run_scheduled()
                     else:
                         self.dispatch()
+                except InterruptedError:
+                    if not self.runtime._interrupt_if_requested(self.state):
+                        raise
+                    break
                 except AgentRuntimeError as error:
                     self.state.errors.append(error.error.to_dict())
                     self.handoff(error.error.message, kind="protocol_error" if error.error.source.startswith("llm") else "execution_error")
@@ -745,5 +828,8 @@ class ProjectCoordinator(ProjectSupervisionMixin, ProjectCommitMixin):
                     self.handoff(str(error), kind="protocol_error" if isinstance(error, InvalidDecisionResponse) else
                                  "unknown_effect" if isinstance(error, UnsettledDecision) else "integrity_error")
         finally:
+            self.close_scheduler()
             self.close_reviews()
+            if self.board['stage'] == 'closed' or self.state.status == 'interrupted':
+                self.record_scheduler_stop()
         return self.state

@@ -184,6 +184,8 @@ class ProjectSupervisionMixin:
             self._review_pool.shutdown(wait=True, cancel_futures=True)
 
     def expert_checkpoint_needed(self, identifier, completed_groups):
+        if self.board.get('parallel_dag'):
+            self.service_readers_during_writer()
         self.service_reviews()
         row = self.board['assignments'].get(identifier, {})
         return (row.get('lifecycle') == 'checkpoint' or bool(self.feedback_view()) or

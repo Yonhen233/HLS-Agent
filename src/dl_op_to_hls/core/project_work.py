@@ -9,7 +9,8 @@ PROFILES = {
     'verification': ('acceptance', 'VerificationSpecialist', 'project.accept'),
     'stage_verification': ('stage_check', 'VerificationSpecialist', 'project.accept'),
 }
-READ_TOOLS = {'project.optimize', 'project.inspect', 'project.read', 'context.read_observation'}
+READ_TOOLS = {'project.optimize', 'project.inspect', 'project.read', 'context.read_observation',
+              'agent.inbox', 'agent.send'}
 
 
 def internal_assignment(proposal):

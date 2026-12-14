@@ -98,6 +98,7 @@ class AgentMessageBus:
         payload: dict[str, Any] | None = None,
         correlation_id: str | None = None,
         parent_message_id: str | None = None,
+        message_id: str | None = None,
     ) -> AgentMessage:
         """Execute publish at the agent_messages boundary.
 
@@ -115,7 +116,7 @@ class AgentMessageBus:
             The structured value promised by the function signature.
         """
         message = AgentMessage(
-            message_id=f"msg_{uuid.uuid4().hex[:16]}",
+            message_id=message_id or f"msg_{uuid.uuid4().hex[:16]}",
             message_type=message_type,
             sender=sender,
             recipient=recipient,
@@ -126,6 +127,16 @@ class AgentMessageBus:
         )
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if message_id:
+                prior = connection.execute(
+                    "SELECT * FROM agent_delegation_messages WHERE message_id=?", (message_id,)
+                ).fetchone()
+                if prior is not None:
+                    saved = self._row(prior)
+                    if (prior["run_id"] != self.run_id or any(saved[key] != value for key, value
+                            in message.to_dict().items() if key != "created_at")):
+                        raise ValueError("Agent message identity changed during replay")
+                    return AgentMessage(**saved)
             row = connection.execute(
                 "SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence "
                 "FROM agent_delegation_messages WHERE run_id=?",
@@ -199,6 +210,21 @@ class AgentMessageBus:
             ).fetchall()
         return [self._row(item) for item in rows]
 
+    def inbox(self, recipient, *, senders, after, limit):
+        """Read the next page for one authorized endpoint without consuming it."""
+        if not senders:
+            return {"messages": [], "next_cursor": after, "has_more": False}
+        placeholders = ",".join("?" for _ in senders)
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM agent_delegation_messages WHERE run_id=? AND recipient=? "
+                f"AND sender IN ({placeholders}) AND sequence>? ORDER BY sequence LIMIT ?",
+                (self.run_id, recipient, *senders, after, limit + 1),
+            ).fetchall()
+        return {"messages": [self._row(row) for row in rows[:limit]],
+                "next_cursor": rows[min(limit, len(rows)) - 1]["sequence"] if rows else after,
+                "has_more": len(rows) > limit}
+
     def _project(self) -> None:
         """Implement the internal _project helper.
 
@@ -208,14 +234,14 @@ class AgentMessageBus:
             The structured value promised by the function signature.
         """
         try:
-            messages = self.history()
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
-            content = "".join(
-                json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) + "\n"
-                for item in messages
-            )
             with self._projection_lock:
+                messages = self.history()
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
+                content = "".join(
+                    json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) + "\n"
+                    for item in messages
+                )
                 temporary.write_text(content, encoding="utf-8")
                 temporary.replace(self.path)
         except OSError:
