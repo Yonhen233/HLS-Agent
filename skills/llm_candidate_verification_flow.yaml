@@ -83,7 +83,6 @@
     "memory.retrieve_similar_experiences",
     "llm.generate_hls_candidate",
     "llm.generate_candidate",
-    "verify.generate_testbench",
     "verify.run_csim",
     "verify_candidate.run",
     "vivado.run_csynth",

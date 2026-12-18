@@ -36,6 +36,8 @@ class SkillPromptContextBuilder:
             candidates = [skill for skill in candidates if skill.name == "llm_candidate_verification_flow"]
             if not candidates:
                 candidates = [registry.get("llm_candidate_verification_flow")]
+        if task.get("project_contract") and not capability_boundary:
+            candidates = [registry.get("project_optimization_flow")]
         selection_notes = [
             "Skills are playbook priors, not strict deterministic plans.",
             "Use each selected skill's purpose, procedure, decision_rules, pitfalls, and verification_guidance as execution guidance; never bypass its structured contract.",

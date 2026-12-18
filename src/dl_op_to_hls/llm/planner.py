@@ -95,14 +95,13 @@ class LLMTodoPlanner:
             ContextBlock("skill_tool_contracts", [
                 {
                     "skill": skill.get("name"),
-                    "allowed_tools": skill.get("allowed_tools", []),
-                    "allowed_specialists": skill.get("allowed_specialists", []),
+                    "context_ref": f"skill_context.available_skills[{index}]",
                 }
-                for skill in skill_context.get("available_skills", [])
+                for index, skill in enumerate(skill_context.get("available_skills", []))
             ], priority=75),
             ContextBlock(
                 "retrieved_memories",
-                self.context_window.compact_records(retrieved_memories, max_items=6, max_tokens=1200),
+                self.context_window.compact_records(retrieved_memories, max_tokens=1200),
                 priority=60,
                 source="memory",
             ),
@@ -111,27 +110,56 @@ class LLMTodoPlanner:
                 "Each todo should include title, assigned_tool, assigned_specialist, dependencies, and inputs.",
                 "Main Agent can only directly use direct_tools and tools listed in the selected skill contract.",
                 "For specialist-owned work, assign the specialist and the intended tool, but do not expose or invoke specialist private tools from Main Agent ReAct.",
+                "Schedule only direct_tools or specialist capability_tools shown here as DAG entrypoints. A Skill's allowed_tools also includes local primitives for internal loops; these are not separate DAG tasks.",
                 "A blocked outcome is owned by runtime capability/recovery gates, not a selectable Skill or implementation path. Do not infer rejection from benchmark labels.",
                 "Every plan_required Goal Contract requirement must be covered by at least one todo; the runtime will reject or repair incomplete plans.",
             ], priority=100, pinned=True, source="system"),
         ]
-        max_context_tokens = min(
-            [
-                int(skill.get("context_policy", {}).get("max_context_tokens", 6000))
-                for skill in skill_context.get("available_skills", [])
-            ]
-            or [6000]
-        )
+        from ..core.context_budget import input_budget
+        max_context_tokens = input_budget(client=client)
+        # Catalog prose repeats playbooks that specialists receive after routing.
+        # Keep every skill and every authority/acceptance field in the planner;
+        # retain the original narrative in a sealed source rather than raising
+        # the limit or cutting the catalog to an arbitrary number of skills.
+        from ..core.prompt_projection import source_reference
+        from copy import deepcopy
+        contracts_source = source_reference({'skill_context':skill_context,'goal_contract':goal_contract},
+                                            client.context, 'planning_contracts')
+        skill_view = deepcopy(skill_context)
+        prose = {'purpose','procedure','examples','pitfalls','tags','verification_guidance'}
+        skill_view['available_skills'] = [{key:value for key,value in skill.items() if key not in prose}
+                                         for skill in skill_context.get('available_skills', [])]
+        goal_view = deepcopy(goal_contract or {})
+        goal_view['requirements'] = [{key:value for key,value in requirement.items() if key != 'description'}
+                                     for requirement in goal_view.get('requirements', [])]
+        for block in blocks:
+            if block.category == 'skill_context':
+                block.content = skill_view
+            if block.category == 'goal_contract':
+                block.content = goal_view
         compiled = ContextPack(blocks=blocks, token_budget=max_context_tokens, query=json.dumps(task, ensure_ascii=False)).compile()
         user_payload = {item["category"]: item["content"] for item in compiled["blocks"]}
         user_payload["context_ledger"] = compiled["ledger"]
+        user_payload['contracts_source'] = contracts_source
+        schema = TODO_PLAN_SCHEMA
+        if task.get('task_type') == 'hls_project':
+            from .plan_contract import PROJECT_ACTIONS, constrained_plan_schema
+            actions = [a for a in PROJECT_ACTIONS if not candidate_skill_tools or a['assigned_tool'] in candidate_skill_tools]
+            user_payload['available_actions'] = actions
+            schema = constrained_plan_schema(actions)
+        from ..core.prompt_projection import project_payload
+        user_payload = project_payload(user_payload, client.context, 'plan', max_context_tokens,
+            protected=('task','goal_contract','skill_context','instructions','contracts_source'))
         emit_llm_event(client.context, "ContextPackBuilt", {"run_id": client.context.get("run_id"), "phase": "plan", **compiled["ledger"]})
         result = client.complete_json(
             system_prompt=prompts.resolve_prompt(client.context, "todo_planner"),
             user_prompt=json.dumps(user_payload, ensure_ascii=False),
-            schema=TODO_PLAN_SCHEMA,
+            schema=schema,
             temperature=0.0,
         )
+        if task.get('task_type') == 'hls_project' and result.get('selected_skill') == 'project_optimization_flow':
+            from .plan_contract import compile_project_acceptance
+            result = compile_project_acceptance(result)
         emit_llm_event(
             client.context,
             "LLMPlanGenerated",

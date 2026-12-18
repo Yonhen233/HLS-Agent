@@ -44,16 +44,18 @@ class LLMTaskInterpreter:
         session_context = client.context.get("session_context") if isinstance(client.context, dict) else None
         user_payload: Any = input_data
         if session_context and (session_context.get("summary") or session_context.get("last_task")):
-            user_payload = json.dumps(
+            from ..core.prompt_projection import project_payload
+            from ..core.context_budget import input_budget
+            session_payload = project_payload(
                 {
                     "current_user_request": input_data,
                     "previous_task": session_context.get("last_task"),
                     "conversation_summary": session_context.get("summary", ""),
-                    "recent_messages": session_context.get("recent_messages", [])[-6:],
+                    "recent_messages": list(reversed(session_context.get("recent_messages", []))),
                     "instruction": "Interpret the current request in context and return a complete normalized task, not a delta.",
-                },
-                ensure_ascii=False,
-            )
+                }, client.context, 'task_interpretation', input_budget(client=client), protected=('current_user_request','instruction'))
+            session_payload['recent_messages'].reverse()
+            user_payload = json.dumps(session_payload, ensure_ascii=False)
         result = client.complete_json(
             system_prompt=prompts.resolve_prompt(client.context, "task_interpreter"),
             user_prompt=user_payload,

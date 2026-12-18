@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from .benchmarks.agent_quality_benchmark import main as benchmark_main
@@ -26,6 +27,7 @@ from .benchmarks.operator_fair_comparison import analyze_template_vs_llm
 from .benchmarks.operator_onnx_cases import run_operator_onnx_cases
 from .core.design_objectives import list_objective_modes
 from .core.durable_queue import DurableWorker
+from .core.job_inputs import snapshot_input, run_queued_task
 from .core.observability import SLOEvaluator
 from .memory.feedback_governance import FeedbackGovernor
 from .rag.calibration import HLSRerankerCalibrator
@@ -262,6 +264,26 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser.add_argument("--lease-seconds", type=float, default=900)
     job_parser = subparsers.add_parser("job-show")
     job_parser.add_argument("job_id")
+    job_cancel = subparsers.add_parser("job-cancel", help="Cancel a queued task and its running process trees.")
+    job_cancel.add_argument("job_id")
+    job_cancel.add_argument("--reason", default="User requested cancellation")
+    job_cancel.add_argument("--wait-seconds", type=float, default=10, help="Wait for cleanup acknowledgement; zero only submits the request.")
+
+    evo_propose = subparsers.add_parser("evolution-propose", help="Distill bounded guidance from independent verified runs.")
+    evo_propose.add_argument("run_dirs", nargs="*", help="Omit to mine verified run sources from active memory; selection is evidence- and budget-based.")
+    evo_distill = subparsers.add_parser("evolution-distill", help="Learn private conditional procedures from concrete verified repairs; consumes model budget.")
+    evo_distill.add_argument("run_dirs", nargs="+")
+    evo_distill.add_argument("--parent-version", default=None)
+    evo_review = subparsers.add_parser("evolution-review", help="Propose a private revision using verified development feedback; consumes model budget.")
+    evo_review.add_argument("evaluation_id")
+    evo_evaluate = subparsers.add_parser("evolution-evaluate", help="Run sequential paired real evaluations; consumes model/tool budget.")
+    evo_evaluate.add_argument("version")
+    evo_evaluate.add_argument("suite_path")
+    evo_evaluate.add_argument("--timeout", type=float, default=1800)
+    evo_promote = subparsers.add_parser("evolution-promote")
+    evo_promote.add_argument("evaluation_id")
+    subparsers.add_parser("evolution-status")
+    subparsers.add_parser("evolution-rollback")
 
     release_register = subparsers.add_parser("release-register")
     release_register.add_argument("component_type", choices=["model", "prompt", "skill"])
@@ -335,6 +357,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     skills_list_parser = subparsers.add_parser("skills-list")
     subparsers.add_parser("skills-validate")
+    draft_skill = subparsers.add_parser('skill-draft-experience', help='Create a reviewable Skill from a measured project optimization.')
+    draft_skill.add_argument('memory_id', type=int)
+    draft_skill.add_argument('--user-id', default='local-user')
+    draft_skill.add_argument('--project-id')
     skill_promote_parser = subparsers.add_parser("skill-promote")
     skill_promote_parser.add_argument("skill_name")
     skill_promote_parser.add_argument("--version")
@@ -681,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "agent-submit":
         agent = _build_agent()
         result = agent.job_queue.enqueue(
-            {"task_input": args.task_input},
+            snapshot_input(args.task_input, agent.config.workspace_root),
             idempotency_key=args.idempotency_key,
             priority=args.priority,
         )
@@ -701,12 +727,48 @@ def main(argv: list[str] | None = None) -> int:
             Returns:
                 The structured value promised by the function signature.
             """
-            state = run_task_llm(payload["task_input"], agent=agent)
-            return {"run_id": state.run_id, "status": state.status, "selected_path": state.selected_path}
+            return run_queued_task(agent, payload)
 
-        result = DurableWorker(agent.job_queue, args.worker_id, handle).run_once(lease_seconds=args.lease_seconds)
+        try:
+            result = DurableWorker(agent.job_queue, args.worker_id, handle).run_once(lease_seconds=args.lease_seconds)
+        finally:
+            agent.close()
         print(json.dumps(result or {"status": "idle"}, indent=2, ensure_ascii=False))
         return 0
+    if args.command.startswith("evolution-"):
+        agent = _build_agent()
+        try:
+            manager = agent.evolution_manager
+            if args.command == "evolution-propose":
+                result = manager.propose(args.run_dirs)
+            elif args.command == "evolution-distill":
+                result = manager.distill(args.run_dirs, agent.llm_client, parent_version=args.parent_version)
+            elif args.command == "evolution-review":
+                result = manager.review(args.evaluation_id, agent.llm_client)
+            elif args.command == "evolution-evaluate":
+                result = manager.evaluate(args.version, json.loads(Path(args.suite_path).read_text(encoding="utf-8-sig")), timeout=args.timeout)
+            elif args.command == "evolution-promote":
+                result = manager.promote(args.evaluation_id)
+            elif args.command == "evolution-rollback":
+                result = manager.rollback()
+            else:
+                result = manager.status()
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        finally:
+            agent.close()
+        return 0
+    if args.command == "job-cancel":
+        agent = _build_agent()
+        try:
+            result = agent.job_queue.cancel(args.job_id, args.reason)
+            deadline = time.monotonic() + max(0, args.wait_seconds)
+            while result["status"] == "cancel_requested" and time.monotonic() < deadline:
+                time.sleep(.1)
+                result = agent.job_queue.get(args.job_id)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 2 if result["status"] == "cancel_requested" else 0
+        finally:
+            agent.close()
     if args.command == "job-show":
         agent = _build_agent()
         print(json.dumps(agent.job_queue.get(args.job_id), indent=2, ensure_ascii=False))
@@ -821,6 +883,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "skills-validate":
         agent = _build_agent()
         print(json.dumps(agent.skill_registry.validation_reports(), indent=2, ensure_ascii=False))
+        return 0
+    if args.command == 'skill-draft-experience':
+        from .skills.experience_guidance import draft_experience_skill
+
+        agent = _build_agent()
+        draft = draft_experience_skill(agent.memory_manager, agent.skill_registry, args.memory_id,
+            user_id=args.user_id, project_id=args.project_id or agent.config.workspace_root.name)
+        print(json.dumps(draft, indent=2, ensure_ascii=False))
         return 0
     if args.command in {"skill-promote", "skill-deprecate"}:
         agent = _build_agent()

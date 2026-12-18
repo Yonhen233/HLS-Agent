@@ -5,6 +5,8 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
+from ..core.process_control import LocalCancellation, close_owned_processes
+
 import base64
 import binascii
 import hashlib
@@ -206,6 +208,8 @@ class MCPServer:
 
         await request_context.session.report_progress(0, 1, f"Starting {name}")
         context = self._execution_context(name, arguments)
+        cancellation = LocalCancellation(context.get("cancellation_token"))
+        context["cancellation_token"] = cancellation
         context["mcp_request"] = {
             "request_id": str(request_context.request_id),
             "protocol_version": request_context.protocol_version,
@@ -216,6 +220,9 @@ class MCPServer:
                 abandon_on_cancel=True,
             )
         except anyio.get_cancelled_exc_class():
+            cancellation.cancel("MCP request cancelled")
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(lambda: close_owned_processes(cancellation))
             raise
         except Exception as exc:  # pragma: no cover - defensive protocol boundary
             await request_context.session.send_log_message(

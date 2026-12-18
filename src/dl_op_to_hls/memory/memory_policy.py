@@ -64,6 +64,8 @@ class MemoryPolicy:
         Returns:
             The structured value promised by the function signature.
         """
+        if candidate.get("kind") == "experience_card":
+            return "experience_card"
         if candidate.get("kind") == "verified_implementation":
             return "verified_implementation"
         if candidate.get("kind") == "parameter_experience":
@@ -97,6 +99,9 @@ class MemoryPolicy:
         if any(marker in text for marker in ("raw log", "stdout", "temporary path", "uncompressed report")):
             return False
         value = candidate.get("value", {})
+        if candidate.get("kind") == "experience_card":
+            # Incomplete observations stay in the run's candidate artifact.
+            return value.get("verified") is True and bool(value.get("provenance", {}).get("trace_sha256"))
         verification = value.get("verification", {}) if isinstance(value, dict) else {}
         verified = self._is_functionally_verified(verification)
         evidence_backed_kinds = {
@@ -162,6 +167,7 @@ class MemoryPolicy:
         """
         memory_type = memory_item.get("memory_type") or memory_item.get("kind")
         return memory_type in {
+            "experience_card",
             "episodic",
             "semantic",
             "failure",

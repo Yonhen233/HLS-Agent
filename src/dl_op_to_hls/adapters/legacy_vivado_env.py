@@ -5,6 +5,8 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
+from ..core.process_control import run_process
+
 import os
 import shutil
 import subprocess
@@ -263,31 +265,23 @@ class HLSVerificationEnv:
         log_path = cwd / log_filename
         timeout = int(timeout_seconds or os.environ.get("DL_OP_TO_HLS_VIVADO_TIMEOUT_SECONDS", "600"))
         started = time.time()
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        process = subprocess.Popen(
-            [executable, "-f", os.path.basename(tcl_file_path)],
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            shell=(os.name == "nt"),
-            creationflags=creationflags,
-        )
         timed_out = False
+        returncode = None
+        from ..core.durable_process import run_durable_process
+        execute = run_durable_process if os.environ.get("DL_OP_TO_HLS_DURABLE_HLS", "1") == "1" else run_process
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            completed = execute(
+                [executable, "-f", os.path.basename(tcl_file_path)], cwd=cwd,
+                capture_output=True, text=True, shell=os.name == "nt", timeout=timeout,
+            )
+            stdout, stderr, returncode = completed.stdout, completed.stderr, completed.returncode
+        except (InterruptedError, TimeoutError, KeyboardInterrupt) as exc:
+            partial = (getattr(exc, "output", None) or "") + "\n" + (getattr(exc, "stderr", None) or "")
+            log_path.write_text(partial + "\nExecution interrupted or deadline exceeded.\n", encoding="utf-8")
+            raise
+        except subprocess.TimeoutExpired as exc:
             timed_out = True
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:  # pragma: no cover - Windows is the primary Vivado HLS environment.
-                process.kill()
-            try:
-                stdout, stderr = process.communicate(timeout=30)
-            except subprocess.TimeoutExpired:
-                stdout = stdout if "stdout" in locals() else ""
-                stderr = (stderr if "stderr" in locals() else "") + "\nVivado HLS process did not terminate cleanly after taskkill."
-
+            stdout, stderr = exc.output or "", exc.stderr or ""
         if timed_out:
             combined = f"ERROR: csynth timed out after {timeout} seconds"
             if stdout:
@@ -310,13 +304,13 @@ class HLSVerificationEnv:
         else:
             combined = (stdout or "") + ("\n=== STDERR ===\n" + (stderr or "") if stderr else "")
             log_path.write_text(combined, encoding="utf-8")
-            status = "success" if process.returncode == 0 else "error"
+            status = "success" if returncode == 0 else "error"
             result = {
                 "project_dir": str(cwd),
                 "synthesis": {
                     "status": status,
-                    "passed": process.returncode == 0,
-                    "errors": [] if process.returncode == 0 else [f"Vivado HLS exited with return code {process.returncode}"],
+                    "passed": returncode == 0,
+                    "errors": [] if returncode == 0 else [f"Vivado HLS exited with return code {returncode}"],
                     "warnings": [],
                     "log_path": str(log_path),
                     "project_dir": str(cwd),

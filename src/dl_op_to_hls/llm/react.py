@@ -56,6 +56,8 @@ class LLMReActDecider:
             The structured value promised by the function signature.
         """
         allowed_actions = allowed_actions or ["direct_tool_only_when_no_specialist", "mark_blocked", "mark_failed"]
+        from ..core.context_budget import input_budget
+        limit = input_budget(client=client)
         compiled = ContextPack(
             blocks=[
                 ContextBlock("todo", todo, priority=100, pinned=True, source="plan"),
@@ -69,11 +71,14 @@ class LLMReActDecider:
                     source="trace",
                 ),
             ],
-            token_budget=3000,
+            token_budget=limit,
             query=str(todo.get("title") or ""),
         ).compile()
         payload = {item["category"]: item["content"] for item in compiled["blocks"]}
         payload["context_ledger"] = compiled["ledger"]
+        from ..core.prompt_projection import project_payload
+        payload = project_payload(payload, client.context, 'main_react', limit,
+            protected=('allowed_actions','direct_tools'))
         emit_llm_event(client.context, "ContextPackBuilt", {"run_id": client.context.get("run_id"), "phase": "react", **compiled["ledger"]})
         result = client.complete_json(
             system_prompt=prompts.resolve_prompt(client.context, "react"),

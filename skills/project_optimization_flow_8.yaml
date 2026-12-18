@@ -1,0 +1,121 @@
+{
+  "name": "project_optimization_flow",
+  "version": "8.0.0",
+  "status": "approved",
+  "description": "Iteratively repair or optimize an existing HLS implementation against an immutable project contract.",
+  "intent": "continuous_todoplan_project",
+  "trigger": {
+    "task_type": "hls_project",
+    "conditions": [
+      "has:project_contract"
+    ]
+  },
+  "preconditions": [
+    "hls_project_dir_exists"
+  ],
+  "purpose": "TodoPlan owns strategy and meaningful work assignments; experts continuously analyze, implement, experiment and self-check within an explicit capability profile.",
+  "procedure": [
+    "TodoPlan issues one schedule/delegate/read/finish/handoff decision, optionally with plan_update and work_state. Initial strategy and first assignments travel together. Each assignment specifies profile codegen/readonly/verification/stage_verification, goal, source, context and return_conditions. Scheduler runs only authorized DAG assignments.",
+    "Read relevant source, apply related nonoverlapping spans atomically with project_patch edits and one current base SHA256, then run CSim before CSynth.",
+    "Use direct calls for single operations, batch for independent reads, optional programs for dependent calls and filtering. Return to the model for new judgments.",
+    "Ordinary compilation failures and temporary regressions are evidence, not forced returns. Codegen may continue local repair. For uncertain causes, use project_experiment begin with question, change, an issued observable (and optional additional_observables), expectations and unclear_if before changing an isolated worktree. Then patch/check/end. Runtime binds both the functional verdict and optional measurements. End normally restores baseline; explicit promote=true and clean_candidate=true retain a current passing trial without probe edits. Remove probes and recheck if source changes. The explanation remains authored and unverified. Continue a permanent repair within the same assignment. project_restore can undo an ordinary local attempt to an observed assignment revision. TodoPlan controls broader strategy and branch selection. Whole-suite counts cannot prove private-input behavior.",
+    "Program inputs contain static task data only; variables do not persist between programs. Bind immutable task references explicitly or read current data inside a program; patch only against its observed SHA256.",
+    "Tool views contain task data; artifact handles select exact root values for bounded detail reads. Runtime candidate snapshots expose failed/unverified constraints for the current revision.",
+    "Context refresh continues the same assignment and spent budget. Reuse the complete author note, current source ranges, active experiment and latest receipts. Unchanged source ranges migrate across exact patches; old check evidence is stale after editing. Repair explicit unmet requirements; do not equate successful synthesis with accepted hardware constraints.",
+    "TodoPlan maintains strategy, evidence, excluded routes and open questions in planner work state. Its read action can query exact issued immutable references, including the full assignment history; references are not evidence already read.",
+    "Experts update their working summary when conclusions change, before compaction, and in runtime_return. Preserve the current question, confirmed observations, uncertainty, next measurement and source focus; missing summaries must be explicit. Summaries are task-local, not long-term lessons.",
+    "TodoPlan supervises active work at committed whole-group checkpoints and may continue the same assignment with in-scope focus or request a safe return. This does not reset context, experiments or candidates. Goal Feedback independently reviews the overall project trajectory; only a valid project change opinion reaches TodoPlan. No-change and unavailable reviews remain silent. It never requests expert return directly. Technical returns go directly to TodoPlan without reviewer approval.",
+    "Memory Agent alone curates explained experience from closed work summaries and verified public receipts. Raw mismatches, vague hypotheses and success alone are not explanations. Retrieval matches the current problem and applicability; use reports preserve the source and may suppress reuse.",
+    "While HLS runs, use durable job progress and already committed read-only evidence work. Quiet output is not failure. Stage checks cannot satisfy final acceptance; Verification reports capability gaps and binds all required supported evidence to the same revision."
+  ],
+  "decision_rules": [
+    "Never change the oracle, hardware limits, interface or source allowlist.",
+    "Do not create individual DAG nodes for project.read, project.patch or project.check; these are local Codegen operations.",
+    "TodoPlan authorizes DAG work with schedule. Scheduler starts independent ready nodes up to the worker limit, waits for committed predecessor evidence, and returns blocked nodes to TodoPlan.",
+    "Use agent.inbox to read notes and settled predecessor results for this node. Use agent.send only for a direct dependency neighbor. Treat notes as unverified context and use the assignment contract and tool receipts for decisions.",
+    "Only TodoPlan chooses the next assignment. A completed local milestone is distinct from independently verified project completion.",
+    "Goal Feedback cannot approve, plan or execute work. It does not gate technical returns.",
+    "A saved native response and authoritative receipts recover the same operation. Unknown effects never justify an automatic duplicate request.",
+    "Returned work, stage evidence and project acceptance are separate. runtime_return reports work and uncertainty; no summary or model claim certifies a stage. Hard stops preserve stale/missing summaries without another paid inference."
+  ],
+  "pitfalls": [
+    "An earlier passing revision cannot validate a later edit.",
+    "Exit code zero alone does not prove that the independent testbench passed."
+  ],
+  "verification_guidance": [
+    "Independent acceptance rechecks artifact hashes, source revision, CSim marker and every hardware upper bound together."
+  ],
+  "examples": [
+    {
+      "scenario": "A source edit fixes numerical behavior but changes timing",
+      "expected_outcome": "Require CSim and synthesis for the new revision; accept only if every bound is met."
+    }
+  ],
+  "recommended_todos": [
+    {
+      "title": "Validate immutable owner task (Runtime prerequisite, not an execution plan)",
+      "assigned_tool": "task.validate_schema",
+      "assigned_specialist": null
+    }
+  ],
+  "allowed_tools": [
+    "task.validate_schema",
+    "project.optimize",
+    "project.inspect",
+    "project.read",
+    "project.patch",
+    "project.check",
+    "project.accept",
+    "context.read_observation",
+    "project.experiment",
+    "project.restore",
+    "agent.inbox",
+    "agent.send"
+  ],
+  "allowed_specialists": [
+    "CodegenSpecialist",
+    "VerificationSpecialist"
+  ],
+  "required_artifacts": [
+    "summary",
+    "trace",
+    "state"
+  ],
+  "context_policy": {
+    "max_context_tokens": 131072,
+    "artifact_mode": "references_only"
+  },
+  "budget_policy": {
+    "max_steps": 16,
+    "max_replans": 3,
+    "max_repair_attempts": 2
+  },
+  "verification_policy": {
+    "generated_code_requires_verification": true
+  },
+  "failure_policy": {
+    "ProjectOptimizationError": {
+      "recommended_action": "replan_with_observed_evidence"
+    }
+  },
+  "memory_policy": {
+    "promote_verified_candidate": false
+  },
+  "tags": [
+    "hls_project",
+    "code_mode",
+    "verification"
+  ],
+  "role_playbooks": {
+    "CodegenSpecialist": {
+      "default": "Read the current candidate, compare its behavior with the immutable task and carry the assigned milestone to measured evidence.",
+      "functional": "Diagnose the public simulation evidence, make a scoped source change, then check the same revision with the independent testbench.",
+      "synthesis": "Inspect the source, directives and target clock together. Submit synthesis on a functionally verified revision and interpret the report.",
+      "metric": "Trace the limiting metric to loop dependencies, storage ports, operator sharing or critical paths. Compare a focused edit under the same device and constraints.",
+      "investigation": "Investigate the delegated question using authorized public source/evidence. Return your work summary, uncertainty and capability gaps; this intent does not grant patch/check authority."
+    },
+    "VerificationSpecialist": {
+      "default": "For stage_check verify the requested supported stage and its prerequisites. For acceptance require all owner requirements with independently checked same-revision CSim/CSynth artifacts. Unsupported RTL/implementation evidence remains unverified. Never edit source or redefine acceptance."
+    }
+  }
+}

@@ -19,11 +19,8 @@ class OptimizationSpecialist(BaseSpecialist):
     """
     name = "OptimizationSpecialist"
     description = "Generates latency/resource/timing suggestions from metrics and scoped memory summaries."
-    allowed_tools = [
-        "rag.retrieve_experience",
-        "memory.retrieve_optimization_rules",
-        "suggestion.suggest_optimization",
-    ]
+    from ..core.role_capabilities import ROLE_TOOLS
+    allowed_tools = list(ROLE_TOOLS['OptimizationSpecialist'])
 
     def can_handle(self, todo) -> bool:
         """Execute can_handle at the optimization_specialist boundary.
@@ -53,12 +50,13 @@ class OptimizationSpecialist(BaseSpecialist):
         """
         scoped = envelope.scoped_state
         observations: list[dict[str, Any]] = []
-        query = f"{envelope.task_summary.get('name')} {envelope.task_summary.get('op_type') or ''} {scoped.get('objective')} optimization"
-        memory_args = {"query": query, "top_k": 5}
+        memory_args = {"task": (scoped.get("state_summary") or {}).get("task") or envelope.task_summary, "defer_packing": True}
+        if self.runtime_context.get("memory_incident"):
+            memory_args["failure"] = self.runtime_context["memory_incident"]
         memory_decision = self._local_react_step(
             envelope,
             observations,
-            "memory.retrieve_optimization_rules",
+            "memory.retrieve_context",
             memory_args,
             force_deterministic=True,
         )
@@ -68,15 +66,15 @@ class OptimizationSpecialist(BaseSpecialist):
             return self._finalize_result(envelope, self._failed_result_from_decision(envelope, observations, memory_decision))
         memory_action = memory_decision.get("action") or {}
         memory_result = self._call_tool(
-            memory_action.get("tool_name") or memory_action.get("tool") or "memory.retrieve_optimization_rules",
+            memory_action.get("tool_name") or memory_action.get("tool") or "memory.retrieve_context",
             memory_action.get("arguments") or memory_args,
             envelope,
             tool_registry,
             permission_gate,
         )
-        rag_context = scoped.get("rag_context") or []
-        for item in memory_result.get("results", [])[:3]:
-            rag_context.append({"summary": item.get("text", "")[:200], "source": item.get("source_run_id"), "text": item.get("text", "")})
+        from ..memory.context import select_context
+        rag_context = select_context(memory_args["task"], list(scoped.get("rag_context") or []) + memory_result.get("results", []),
+                                     2200, self.runtime_context.get("memory_incident"))[0]
         suggest_args = {
             "state": scoped.get("state_summary", {}),
             "report": scoped.get("report") or {},

@@ -22,4 +22,16 @@ def normalize_hls_project_task(task: dict) -> dict:
     normalized = dict(task)
     normalized["objective"] = normalize_objective_mode(task.get("objective", "resource"), default="resource")
     normalized.setdefault("name", "existing_hls_project")
+    if task.get('project_contract'):
+        from ..core.project_requirements import compile_project_contract
+        normalized['project_contract'] = compile_project_contract(task)
+        unknown = normalized['project_contract']['compiled_requirements']['unverified_required']
+        if unknown:
+            boundary = dict(normalized.get('capability_boundary') or {
+                'kind': 'unverified_project_requirements', 'decision': 'needs_requirement_checker',
+                'reasons': []})
+            boundary['reasons'] = list(dict.fromkeys([*boundary.get('reasons', []),
+                *[f'Required project constraint has no reliable checker: {name}' for name in unknown]]))
+            boundary['unverified_project_requirements'] = unknown
+            normalized['capability_boundary'] = boundary
     return normalized

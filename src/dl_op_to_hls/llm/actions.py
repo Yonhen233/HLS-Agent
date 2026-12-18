@@ -73,7 +73,9 @@ def build_layered_tool_view(tool_registry, specialist_router) -> dict[str, Any]:
     Returns:
         The structured value promised by the function signature.
     """
-    canonical_tools = tool_registry.list_tools(include_aliases=False)
+    canonical_tools = [tool for tool in tool_registry.list_tools(include_aliases=False)
+                       if tool.dag_entrypoint]
+    entrypoints = {tool.name for tool in canonical_tools}
     specialist_specs = specialist_router.list_specialists()
     specialist_private_tools = {
         tool_name
@@ -105,7 +107,7 @@ def build_layered_tool_view(tool_registry, specialist_router) -> dict[str, Any]:
         {
             "name": item.get("name"),
             "description": item.get("description"),
-            "capability_tools": item.get("allowed_tools", []),
+            "capability_tools": [name for name in item.get("allowed_tools", []) if name in entrypoints],
         }
         for item in specialist_specs
     ]

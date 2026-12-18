@@ -18,6 +18,7 @@ from ..adapters.llm_adapter import LLMAdapter
 from ..adapters.vivado_hls_adapter import VivadoHLSAdapter
 from ..core.artifacts import ArtifactManager
 from ..core.agent_messages import AgentMessageBus
+from ..llm.config import optional_limit
 from ..core.budgets import RunBudget
 from ..core.config import AppConfig
 from ..core.credential_broker import CredentialBroker
@@ -37,6 +38,7 @@ from ..core.workspace_context import WorkspaceContext
 from ..db.database import Database
 from ..db.repositories import MetadataRepository
 from ..memory.memory_manager import MemoryManager
+from ..memory.evolution import EvolutionManager
 from ..memory.memory_tools import (
     compress_run_context,
     extract_memory_candidates,
@@ -45,6 +47,7 @@ from ..memory.memory_tools import (
     retrieve_optimization_rules,
     retrieve_conversation,
     retrieve_similar_experiences,
+    retrieve_context,
     save_skill,
     write_short_term,
 )
@@ -115,6 +118,7 @@ class MainAgent:
             self.config.workspace_root,
             runs_root=self.config.runs_root,
         )
+        self.evolution_manager = EvolutionManager(self.database, self.config.workspace_root, self.config.runs_root)
         self.session_manager = SessionManager(self.config.runs_root / "sessions", self.database)
         self.workspace_context = WorkspaceContext(
             self.config.workspace_root,
@@ -255,6 +259,12 @@ class MainAgent:
         Returns:
             The structured value promised by the function signature.
         """
+        from ..core.project_workspace import register_project_tools
+        register_project_tools(self.registry)
+        from ..core.project_inbox import register_inbox_tools
+        register_inbox_tools(self.registry)
+        from ..core.observation_store import register_observation_tools
+        register_observation_tools(self.registry)
         result_schema = simple_schema({"status": {"type": "string"}}, ["status"])
         self.registry.register(
             ToolSpec(
@@ -408,6 +418,7 @@ class MainAgent:
                         "run_id": {"type": "string"},
                         "view": {"type": "string", "enum": ["decisions", "decision_ledger", "todos", "todo_history", "failures", "errors", "evidence", "memory_context"]},
                         "max_items": {"type": "integer"},
+                        "token_budget": {"type": "integer", "minimum": 1},
                     },
                     "required": ["run_id"],
                 },
@@ -470,6 +481,14 @@ class MainAgent:
                 handler=retrieve_similar_experiences,
             )
         )
+        from ..memory.project_agent import register_project_memory
+        register_project_memory(self.registry)
+        self.registry.register(ToolSpec(name="memory.retrieve_context",
+            description="Retrieve current evidence and transferable methods for a structured task or failure.",
+            input_schema=simple_schema({"task": {"type": "object"}, "failure": {"type": "object"},
+                "token_budget": {"type": "integer"}, "defer_packing": {"type": "boolean"}}, ["task"]),
+            output_schema=simple_schema({"status": {"type": "string"}}), permission_level="read",
+            tags=["memory"], handler=retrieve_context))
         self.registry.register(
             ToolSpec(
                 name="memory.retrieve_failure_cases",
@@ -764,9 +783,14 @@ class MainAgent:
         Returns:
             The structured value promised by the function signature.
         """
+        from ..skills.experience_guidance import TAG
+        from ..skills.task_scope import skill_digest
+
+        released_skills = [skill for skill in self.skill_registry.list_skills()
+                           if TAG not in skill.tags or skill.status == 'approved']
         skill_manifest = sorted(
             (skill.name, skill.version, skill.status)
-            for skill in self.skill_registry.list_skills()
+            for skill in released_skills
         )
         prompt_fingerprints = prompts.prompt_fingerprints()
         prompt_version = f"2.1.0-{stable_hash(prompt_fingerprints)[:12]}"
@@ -794,8 +818,9 @@ class MainAgent:
             ("skill", "approved-skills", stable_hash(skill_manifest)[:12], {"skills": skill_manifest}),
         ]
         bundles.extend(
-            ("skill", skill.name, skill.version, {"source": skill.source, "status": skill.status})
-            for skill in self.skill_registry.list_skills()
+            ("skill", skill.name, skill.version, {"source": skill.source, "status": skill.status,
+                **({'guidance_sha256': skill_digest(skill)} if TAG in skill.tags else {})})
+            for skill in released_skills
         )
         for component_type, name, version, config in bundles:
             self.release_manager.register(component_type, name, version, config)
@@ -803,6 +828,10 @@ class MainAgent:
                 self.release_manager.status(component_type, name)
             except KeyError:
                 self.release_manager.set_baseline(component_type, name, version)
+            else:
+                if (component_type, name, version) == ("skill", "project_optimization_flow", "8.0.0"):
+                    # New runs use DAG scheduling. Checkpoints restore their pinned Skill separately.
+                    self.release_manager.set_baseline(component_type, name, version, upgrade_from="7.0.0")
 
     def make_run_id(self, task: dict[str, Any]) -> str:
         """Execute make_run_id at the agent boundary.
@@ -908,8 +937,10 @@ class MainAgent:
         artifact_manager = ArtifactManager(run_id=run_id, run_dir=run_dir, permission_gate=self.permission_gate, hooks=hooks)
         run_budget = RunBudget(
             max_llm_calls=self.llm_client.config.max_llm_calls,
-            max_tool_calls=int(os.environ.get("DL_OP_TO_HLS_MAX_TOOL_CALLS", "80")),
+            max_tool_calls=optional_limit(os.environ.get("DL_OP_TO_HLS_MAX_TOOL_CALLS",
+                "none" if self.llm_client.config.limit_policy == "claude_aligned_v1" else "80")),
             max_total_tokens=self.llm_client.config.max_total_tokens,
+            enforce_skill_limits=self.llm_client.config.limit_policy != "claude_aligned_v1",
         )
         scheduler = BoundedScheduler(
             SchedulerPolicy(
@@ -1088,8 +1119,13 @@ class MainAgent:
             return None
         return {
             "name": skill.name,
+            "version": skill.version,
+            "status": skill.status,
             "description": skill.description,
             "intent": skill.intent,
+            "procedure": skill.procedure,
+            "verification_guidance": skill.verification_guidance,
+            "integrity": skill.integrity,
             "trigger": skill.trigger,
             "preconditions": skill.preconditions,
             "recommended_todos": skill.recommended_todos,

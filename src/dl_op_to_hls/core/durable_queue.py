@@ -8,9 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
+from .process_control import (LocalCancellation, cancellation_scope, check_cancelled,
+                              current_cancellation, close_owned_processes, ProcessCleanupError)
 
 
 def _now_iso() -> str:
@@ -109,6 +112,8 @@ class DurableJobQueue:
             ).fetchone()
             connection.commit()
         result = self._row(row)
+        if result["payload"] != payload:
+            raise ValueError("Idempotency key already refers to different frozen inputs")
         result["deduplicated"] = result["job_id"] != job_id
         return result
 
@@ -175,8 +180,8 @@ class DurableJobQueue:
         with self.database.connect() as connection:
             cursor = connection.execute(
                 """UPDATE agent_jobs SET lease_expires_at = ?, updated_at = ?
-                   WHERE job_id = ? AND status = 'running' AND lease_owner = ?""",
-                (time.time() + max(1.0, lease_seconds), _now_iso(), job_id, worker_id),
+                   WHERE job_id = ? AND status = 'running' AND lease_owner = ? AND lease_expires_at > ?""",
+                (time.time() + max(1.0, lease_seconds), _now_iso(), job_id, worker_id, time.time()),
             )
             connection.commit()
             return cursor.rowcount == 1
@@ -332,6 +337,25 @@ class DurableJobQueue:
             raise KeyError(job_id)
         return self._row(row)
 
+    def cancel(self, job_id: str, reason: str = "User requested cancellation") -> dict[str, Any]:
+        """Request cancellation without claiming process cleanup completed."""
+        with self.database.connect() as connection:
+            connection.execute("""UPDATE agent_jobs SET
+                status=CASE WHEN status='pending' THEN 'cancelled' ELSE 'cancel_requested' END,
+                error_json=?, updated_at=? WHERE job_id=? AND status IN ('pending','running')""",
+                (_stable_json({"error_type": "UserInterruptError", "message": reason}), _now_iso(), job_id))
+            connection.commit()
+        return self.get(job_id)
+
+    def acknowledge_cancel(self, job_id: str, owner: str) -> dict[str, Any]:
+        """Confirm cleanup only for the worker that still owns the cancelled job."""
+        with self.database.connect() as connection:
+            connection.execute("""UPDATE agent_jobs SET status='cancelled', lease_owner=NULL,
+                lease_expires_at=NULL, updated_at=? WHERE job_id=? AND lease_owner=?
+                AND status='cancel_requested'""", (_now_iso(), job_id, owner))
+            connection.commit()
+        return self.get(job_id)
+
     def pending_outbox(self, limit: int = 100) -> list[dict[str, Any]]:
         """Execute pending_outbox at the durable_queue boundary.
 
@@ -439,22 +463,79 @@ class DurableWorker:
         Returns:
             The structured value promised by the function signature.
         """
-        job = self.queue.claim(self.worker_id, lease_seconds=lease_seconds)
+        # Each attempt owns a distinct fence even if a worker name is reused.
+        owner = f"{self.worker_id}:{uuid.uuid4().hex}"
+        job = self.queue.claim(owner, lease_seconds=lease_seconds)
         if job is None:
             return None
+        cancellation = LocalCancellation(current_cancellation())
+        stopped = threading.Event()
+
+        def cleanup_unconfirmed(exc):
+            """Keep uncertain cleanup visible without cancelling a successor's lease."""
+            if self.queue.get(job["job_id"])["lease_owner"] == owner:
+                self.queue.cancel(job["job_id"], f"Process cleanup unconfirmed: {exc}")
+            return {"job_id": job["job_id"], "status": "cleanup_unconfirmed", "error": str(exc)}
+
+        def renew():
+            """Renew the lease periodically and cancel work when ownership is lost."""
+            while not stopped.wait(min(1.0, max(0.1, lease_seconds / 3))):
+                try:
+                    if not self.queue.heartbeat(job["job_id"], owner, lease_seconds=lease_seconds):
+                        cancellation.cancel("Job cancelled or worker lease lost")
+                        return
+                except Exception:
+                    cancellation.cancel("Worker could not renew its lease")
+                    return
+
+        heartbeat = threading.Thread(target=renew, name="hls-job-lease", daemon=True)
+        heartbeat.start()
         try:
-            result = self.handler(job["payload"])
+            with cancellation_scope(cancellation):
+                result = self.handler({**job["payload"], "_job_id": job["job_id"]})
+                check_cancelled()
+            close_owned_processes(cancellation)
+            if result.get("status") == "interrupted":
+                self.queue.cancel(job["job_id"], "Task interrupted")
+                return self.queue.acknowledge_cancel(job["job_id"], owner)
             return self.queue.commit(
                 job["job_id"],
-                self.worker_id,
+                owner,
                 result,
                 commit_key=f"{job['job_id']}:attempt:{job['attempts']}",
                 expected_version=int(job["state_version"]),
             )
+        except (InterruptedError, KeyboardInterrupt) as exc:
+            cancellation.cancel(str(exc) or "User interrupted worker")
+            try:
+                close_owned_processes(cancellation)
+            except ProcessCleanupError as cleanup_error:
+                return cleanup_unconfirmed(cleanup_error)
+            if self.queue.get(job["job_id"])["lease_owner"] != owner:
+                return {"job_id": job["job_id"], "status": "lease_lost"}
+            self.queue.cancel(job["job_id"], str(exc) or "User interrupted worker")
+            return self.queue.acknowledge_cancel(job["job_id"], owner)
+        except ProcessCleanupError as exc:
+            # A request is not an acknowledgement. Keep the lease/state visible
+            # for diagnosis instead of falsely reporting cancellation completed.
+            return cleanup_unconfirmed(exc)
         except Exception as exc:
+            try:
+                close_owned_processes(cancellation)
+            except ProcessCleanupError as cleanup_error:
+                return cleanup_unconfirmed(cleanup_error)
+            current = self.queue.get(job["job_id"])
+            if current["lease_owner"] != owner:
+                return {"job_id": job["job_id"], "status": "lease_lost"}
+            if current["status"] == "cancel_requested":
+                return self.queue.acknowledge_cancel(job["job_id"], owner)
             return self.queue.fail(
                 job["job_id"],
-                self.worker_id,
+                owner,
                 {"error_type": type(exc).__name__, "message": str(exc)},
                 retryable=True,
+                retry_delay_seconds=min(60.0, 2.0 ** int(job["attempts"])),
             )
+        finally:
+            stopped.set()
+            heartbeat.join(timeout=6)

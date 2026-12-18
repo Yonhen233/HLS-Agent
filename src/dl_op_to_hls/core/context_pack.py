@@ -131,7 +131,7 @@ class ContextPack:
             used = 0
             for index, sentence in ranked:
                 cost = manager.estimate_tokens(sentence)
-                if chosen and used + cost > max_tokens:
+                if used + cost > max_tokens:
                     continue
                 chosen.append((index, sentence))
                 used += cost
@@ -139,28 +139,13 @@ class ContextPack:
                     break
             return "\n".join(item for _, item in sorted(chosen))
         if isinstance(value, list):
-            selected = []
-            used = 0
-            for item in value:
-                compact = self._extract(item, max_tokens - used, manager)
-                if compact in (None, "", [], {}):
-                    continue
-                cost = manager.estimate_tokens(compact)
-                if selected and used + cost > max_tokens:
-                    break
-                selected.append(compact)
-                used += cost
-            return selected
+            from .prompt_projection import pack_records
+            return pack_records(value, max_tokens, manager)
         if isinstance(value, dict):
             result: dict[str, Any] = {}
             used = 0
             for key, item in value.items():
-                compact = self._extract(item, max_tokens - used, manager)
-                if compact in (None, "", [], {}):
-                    continue
-                result[key] = compact
-                used += manager.estimate_tokens({key: compact})
-                if used >= max_tokens:
-                    break
+                if manager.estimate_tokens({**result, key:item}) <= max_tokens:
+                    result[key] = item
             return result
         return value if manager.estimate_tokens(value) <= max_tokens else None

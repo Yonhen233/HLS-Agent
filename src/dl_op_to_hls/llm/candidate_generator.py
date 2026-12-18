@@ -96,17 +96,13 @@ class LLMCandidateGenerator:
                 )
             )
         hls_contract = self._hls_contract(op_spec)
-        reuse_context = self._select_reuse_context(op_spec, rag_context)
-        payload = {
-            "op_spec": op_spec,
-            "verified_reuse_context": reuse_context,
-            "hls_contract": hls_contract,
-            "constraints": [
-                "Write files only under candidate/ relative path",
-                "requires_verification must be true",
-                "Do not mark candidate as verified",
-            ],
-        }
+        from ..memory.context import record_delivery
+        pinned = client.context.get("memory_context", [])
+        guidance = self._select_experience_guidance(op_spec, client.context)
+        payload, combined, delivery_selection = self._request_payload(op_spec, pinned, guidance, hls_contract, client.context)
+        reuse_context = [item for item in combined if item.get("memory_type") != "evaluated_experience"]
+        guidance = [item for item in combined if item.get("memory_type") == "evaluated_experience"]
+        delivery_hash = record_delivery(client.context, reuse_context + guidance, "candidate_generation", selection=delivery_selection, task=op_spec)
         result = client.complete_json(
             system_prompt=prompts.resolve_prompt(client.context, "candidate_generator"),
             user_prompt=json.dumps(payload, ensure_ascii=False),
@@ -167,6 +163,39 @@ class LLMCandidateGenerator:
                 "file_count": len(written),
             },
         )
+        from ..memory.experience import digest, file_digest
+        sources = {Path(path).relative_to(target_root).as_posix(): Path(path).read_text(encoding="utf-8") for path in written}
+        roles = {Path(item["relative_path"]).as_posix(): item.get("role") for item in files}
+        implementation_sources = {name: value for name, value in sources.items()
+            if Path(name).suffix in {".h", ".hpp", ".cpp"} and "testbench" not in Path(name).stem.lower()
+            and not Path(name).stem.lower().startswith(("tb_", "test_")) and roles.get(name) != "testbench"}
+        revision = {"sources": sources, "implementation_sources": implementation_sources, "delivery_sha256": delivery_hash}
+        revision_path = target_root / "candidate_history" / (digest(revision) + ".json")
+        revision_path.parent.mkdir(parents=True, exist_ok=True)
+        revision_path.write_text(json.dumps(revision, ensure_ascii=False), encoding="utf-8")
+        emit_llm_event(client.context, "CandidateRevisionRecorded", {"run_id": client.context.get("run_id"),
+            "path": str(revision_path), "sha256": file_digest(revision_path), "evidence_refs": [str(revision_path)],
+            "delivery_sha256": delivery_hash})
+        declarations = {str(item.get("memory_id")): item for item in result.get("experience_decisions", []) if isinstance(item, dict)}
+        for item in reuse_context + guidance:
+            declaration = declarations.get(str(item.get("id")), {})
+            decision = declaration.get("decision", "unresolved")
+            if decision not in {"adopted", "rejected", "unresolved"}:
+                decision = "unresolved"
+            emit_llm_event(client.context, "MemoryUseDeclared", {"run_id": client.context.get("run_id"),
+                "memory_id": item.get("id"), "decision": decision, "reason": declaration.get("reason", "No explicit model declaration"),
+                "declaration_only": True, "candidate_revision": str(revision_path),
+                "evidence_refs": [str(revision_path)] + item.get("evidence_refs", [])})
+            from ..memory.design_experience import check_application
+            application = check_application(item, declaration, implementation_sources)
+            if application is not None:
+                application.update(candidate_revision=str(revision_path),
+                                   candidate_revision_sha256=file_digest(revision_path), delivery_sha256=delivery_hash)
+                application_path = target_root / 'candidate_history' / ('application_' + digest(application) + '.json')
+                application_path.write_text(json.dumps(application, ensure_ascii=False), encoding='utf-8')
+                emit_llm_event(client.context, 'MemoryApplicationChecked', {
+                    'run_id': client.context.get('run_id'), **application,
+                    'artifact_path': str(application_path), 'artifact_sha256': file_digest(application_path)})
         return {
             "status": "candidate_generated",
             "source": "llm_generated",
@@ -178,10 +207,62 @@ class LLMCandidateGenerator:
             "reuse_context": {
                 "candidate_count": len(rag_context),
                 "accepted_count": len(reuse_context),
-                "policy": "same-operator verified evidence only",
+                "policy": "typed evidence and task-scoped advisory methods; fresh verification required",
                 "sources": [item.get("source_id") or item.get("source_run_id") for item in reuse_context],
             },
         }
+
+    @staticmethod
+    def _request_payload(op_spec, pinned, guidance, hls_contract, context, max_tokens=None):
+        """Pack advice after bounding repair state and accounting for the full user body."""
+        from copy import deepcopy
+        from ..core.prompt_projection import project_payload, report_view, source_reference, error_view
+        from ..core.token_budget import TokenBudgetManager
+        from ..memory.context import select_context
+        from ..core.context_budget import input_budget
+        max_tokens = input_budget(context, explicit_limit=max_tokens)
+        task = deepcopy(op_spec)
+        repair = task.pop('candidate_generation_context', {})
+        if repair:
+            repair['source_reference'] = source_reference(repair, context, 'candidate_repair')
+            if isinstance(repair.get('last_error'), dict):
+                repair['last_error'] = error_view(repair['last_error'], context)
+            for key in ('task','op_spec'):
+                if repair.get(key) == task:
+                    repair[key] = {'context_ref':'op_spec'}
+            if isinstance(repair.get('last_report'), dict):
+                repair['last_report'] = report_view(repair['last_report'])
+            if isinstance(repair.get('repair_evidence'), dict):
+                evidence = repair['repair_evidence']
+                repair['repair_evidence'] = {key:evidence[key] for key in
+                    ('status','error_type','diagnosis','repair_hint','matched_lines','artifact_path') if key in evidence}
+            repair = project_payload(repair, context, 'candidate_repair_view', max_tokens)
+        payload = {'op_spec':task, 'candidate_generation_context':repair,
+            'verified_reuse_context':[], 'evaluated_experience_guidance':[], 'hls_contract':hls_contract,
+            'constraints':['Write files only under candidate/ relative path',
+                'requires_verification must be true', 'Do not mark candidate as verified',
+                'Experience guidance is advisory; current inputs require fresh functional and synthesis evidence',
+                'For each supplied experience ID, return experience_decisions with adopted/rejected/unresolved and a concrete reason. This is a declaration, not evidence of benefit.',
+                'For an adopted concrete_design_proposal, also return application with target_file, an exact target_snippet from the emitted implementation, parameters and inspections. Bind the actual code; unresolved inspections must stay unresolved. Structure matches do not prove correctness or benefit.',
+                'Context source references identify complete evidence files; do not claim to have read their contents.']}
+        payload = project_payload(payload, context, 'candidate_input', max_tokens,
+            protected=('op_spec','hls_contract','constraints','verified_reuse_context','evaluated_experience_guidance'))
+        manager = TokenBudgetManager()
+        candidates = [item for item in pinned if item.get('memory_type') != 'evaluated_experience'] + guidance
+        budget = max(0, max_tokens - manager.estimate_tokens(payload))
+        base_context = deepcopy(payload)
+        while True:
+            chosen, selection = select_context(task, candidates, budget, context.get('memory_incident'),
+                current_context=base_context,
+                capabilities=('independent_integer_reference', 'quantization_preservation'))
+            payload['verified_reuse_context'] = [item for item in chosen if item.get('memory_type') != 'evaluated_experience']
+            payload['evaluated_experience_guidance'] = [item for item in chosen if item.get('memory_type') == 'evaluated_experience']
+            overflow = manager.estimate_tokens(payload) - max_tokens
+            if overflow <= 0:
+                return payload, chosen, selection
+            if not chosen or budget == 0:
+                raise ValueError('Candidate prompt contract exceeds its context budget')
+            budget = max(0, budget-overflow)
 
     @staticmethod
     def _hls_contract(op_spec: dict[str, Any]) -> dict[str, Any]:
@@ -210,6 +291,7 @@ class LLMCandidateGenerator:
             params = op_spec.get("operator_params") or op_spec.get("params") or {}
             contract["conv2d"] = {
                 "layout": params.get("layout", "NHWC"),
+                "weight_layout": "HWIO (kernel_h, kernel_w, input_channel, output_channel)",
                 "kernel_size": params.get("kernel_size") or params.get("kernel"),
                 "stride": params.get("stride", [1, 1]),
                 "padding": params.get("padding", "valid"),
@@ -256,6 +338,24 @@ class LLMCandidateGenerator:
         return errors
 
     @staticmethod
+    def _select_experience_guidance(op_spec: dict[str, Any], context: dict[str, Any]) -> list[dict[str, Any]]:
+        """Admit pinned, scoped runtime guidance independently of model-supplied tool arguments."""
+        from ..memory.experience import applicability
+        from ..memory.context import compatible
+
+        versions = (context.get("release_manifest") or {}).get("evolution") or []
+        current = applicability(op_spec)
+        accepted = []
+        for item in context.get("evolution_guidance") or []:
+            scope = item.get("applicability")
+            if (item.get("memory_type") == "evaluated_experience" and item.get("source") in versions
+                    and isinstance(scope, dict)
+                    and compatible(op_spec, item.get("transfer_scope") or scope, context.get("memory_incident"))):
+                from ..memory.context import project
+                accepted.append(project(item))
+        return accepted
+
+    @staticmethod
     def _select_reuse_context(op_spec: dict[str, Any], rag_context: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Implement the internal _select_reuse_context helper.
 
@@ -268,31 +368,8 @@ class LLMCandidateGenerator:
         Returns:
             The structured value promised by the function signature.
         """
-        operator = str(op_spec.get("op_type") or "").lower()
-        accepted: list[dict[str, Any]] = []
-        seen_sources: set[str] = set()
-        for item in rag_context:
-            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-            kind = str(item.get("kind") or item.get("memory_type") or metadata.get("memory_type") or "").lower()
-            verification = item.get("verification") if isinstance(item.get("verification"), dict) else metadata.get("verification")
-            verified = kind in {"verified_implementation", "parameter_experience"} or (
-                isinstance(verification, dict) and verification.get("passed") is True
-            )
-            text = json.dumps(item, ensure_ascii=False, default=str).lower()
-            if verified and operator and operator in text:
-                source_key = str(
-                    item.get("source_run_id")
-                    or metadata.get("source_run_id")
-                    or item.get("source_id")
-                    or metadata.get("source_id")
-                    or text
-                )
-                if source_key in seen_sources:
-                    continue
-                seen_sources.add(source_key)
-                accepted.append(item)
-        accepted.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
-        return accepted[:3]
+        from ..memory.context import select_context
+        return select_context(op_spec, [item for item in rag_context if item.get("memory_type") != "evaluated_experience"], token_budget=2200)[0]
 
     def _write_rejected_candidate_artifact(self, candidate: dict[str, Any], sandbox_result: dict[str, Any], client) -> str | None:
         """Implement the internal _write_rejected_candidate_artifact helper.

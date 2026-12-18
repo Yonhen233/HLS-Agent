@@ -12,6 +12,13 @@ from typing import Any
 from ..core.errors import build_error, error_result
 from .functional_verification import write_fallback_reference_data
 
+FALLBACK_TEMPLATES = {
+    "Dense": ("dense.h.j2", "dense.cpp.j2"),
+    "MatMul": ("matmul.h.j2", "matmul.cpp.j2"),
+    "ReLU": ("relu.h.j2", "relu.cpp.j2"),
+    "Add": ("add.h.j2", "add.cpp.j2"),
+}
+
 
 def _load_template(template_dir: Path, name: str) -> Template:
     """Implement the internal _load_template helper.
@@ -226,12 +233,7 @@ def render_fallback_operator(task: dict[str, Any], output_dir: str) -> dict[str,
     dtype = task.get("dtype", "ap_fixed<16,6>")
     generated_dir = Path(output_dir)
     generated_dir.mkdir(parents=True, exist_ok=True)
-    template_map = {
-        "Dense": ("dense.h.j2", "dense.cpp.j2"),
-        "MatMul": ("matmul.h.j2", "matmul.cpp.j2"),
-        "ReLU": ("relu.h.j2", "relu.cpp.j2"),
-        "Add": ("add.h.j2", "add.cpp.j2"),
-    }
+    template_map = FALLBACK_TEMPLATES
     if op_type not in template_map:
         return error_result(
             build_error(

@@ -5,7 +5,11 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 
 from __future__ import annotations
 
+from ..core.process_control import run_process
+
 import re
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -107,23 +111,36 @@ class VivadoHLSAdapter:
         if os.name == "nt" and len(str(work_dir)) >= 120:
             staging_root = Path(
                 os.environ.get("DL_OP_TO_HLS_VIVADO_STAGING_ROOT", "")
-                or (Path(tempfile.gettempdir()) / "dl_op_to_hls_vivado")
+                or (Path(work_dir.anchor) / "hls_staging")
             )
             staging_root.mkdir(parents=True, exist_ok=True)
-            staging_dir = staging_root / f"candidate_{int(time.time() * 1000)}"
-            staging_dir.mkdir(parents=True, exist_ok=False)
-            for child in work_dir.iterdir():
-                if child.is_file() and child.suffix.lower() in {
-                    ".cpp", ".h", ".hpp", ".inc", ".tcl", ".dat", ".bin", ".txt"
-                }:
-                    shutil.copy2(child, staging_dir / child.name)
-                elif child.is_dir() and child.name in {"tb_data", "weights"}:
-                    shutil.copytree(child, staging_dir / child.name, dirs_exist_ok=True)
+            from ..core.hls_inputs import collect_hls_inputs
+            from ..core.durable_process import file_hash
+            sources = collect_hls_inputs(work_dir)
+            identity = {"work_dir": str(work_dir.resolve()), "inputs": {
+                str(p.relative_to(work_dir)): file_hash(p) for p in sources}}
+            key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+            staging_dir = staging_root / key
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            for child in sources:
+                if child.resolve() == Path(tcl_path).resolve():
+                    continue
+                target = staging_dir / child.relative_to(work_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    if file_hash(target) != file_hash(child):
+                        raise ValueError("Durable short-path staging inputs were modified")
+                else:
+                    shutil.copy2(child, target)
             execution_tcl = staging_dir / Path(tcl_path).name
             tcl_text = Path(tcl_path).read_text(encoding="utf-8", errors="ignore")
             original_path = str(work_dir).replace("\\", "/")
             tcl_text = tcl_text.replace(original_path, ".").replace(str(work_dir), ".")
-            execution_tcl.write_text(tcl_text, encoding="utf-8")
+            if execution_tcl.exists():
+                if execution_tcl.read_text(encoding="utf-8") != tcl_text:
+                    raise ValueError("Durable staging Tcl changed for the same input revision")
+            else:
+                execution_tcl.write_text(tcl_text, encoding="utf-8")
             execution_dir = staging_dir
 
         result = bridge.run_with_existing_tcl(
@@ -348,8 +365,10 @@ class VivadoHLSAdapter:
         timeout = int(timeout_seconds or 900)
         started = time.time()
         command = self._vitis_command(executable, tcl_path)
+        from ..core.durable_process import run_durable_process
+        execute = run_durable_process if os.environ.get("DL_OP_TO_HLS_DURABLE_HLS", "1") == "1" else run_process
         try:
-            completed = subprocess.run(
+            completed = execute(
                 command,
                 cwd=work_dir,
                 capture_output=True,
@@ -374,6 +393,10 @@ class VivadoHLSAdapter:
                     "toolchain": "vitis_hls",
                 },
             }
+        except (InterruptedError, TimeoutError, KeyboardInterrupt) as exc:
+            partial = (getattr(exc, "output", None) or "") + "\n" + (getattr(exc, "stderr", None) or "")
+            log_path.write_text(partial + "\nExecution interrupted or deadline exceeded.\n", encoding="utf-8")
+            raise
         except subprocess.TimeoutExpired:
             log_path.write_text(f"ERROR: vitis-run csynth timed out after {timeout} seconds", encoding="utf-8")
             return {

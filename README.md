@@ -4,6 +4,12 @@
 
 你可以让它生成 HLS 工程、检查输出是否符合参考结果，也可以根据综合报告继续调整资源占用、延迟和吞吐率。每次任务的代码、测试文件、日志和报告都会保存在本地，方便查看和继续使用。
 
+长任务可以通过 `agent-submit` 提交、`worker-once` 执行、`job-show` 查询和 `job-cancel` 取消。已留存的优化经验可以在审核后成为任务指导，见[查找历史经验](#查找历史经验)。
+
+对于带验收合同的 HLS 工程，TodoPlan 管理里程碑 DAG 并授权节点任务，Scheduler 根据已提交的合格回执释放依赖。只读专家各自使用固定的源码快照，可彼此并行，也可与修改或验收任务并行。同一工作候选的修改和验收串行。每个 DAG 节点实例拥有持久化 Inbox，只能与有直接依赖边的节点收发消息。规划更新保留已完成节点的身份，替换节点或重新委派时使用新 Inbox。Codegen 在一个委派内连续分析、改写和试验，Verification 对同一源码版本独立验收，Goal Feedback 审查整体计划并按需反馈，Memory Agent 负责提炼和召回有证据的经验。
+
+任务节点绑定对应角色的已批准 Skill 版本和工具权限。模型上下文按任务和角色组装，保留当前源码、测量结果、工作摘要和近期完整工具交互。可并行的读取可以批量发起，大型回执和旧交互保留可回查引用。HLS 由持久化作业运行，等待期间可处理已提交的独立证据读取。Checkpoint 和工具回执记录可恢复的边界，Trace 串联规划、委派和工具执行。
+
 ## 开始前的准备
 
 - Python 3.11 或更高版本。
@@ -195,6 +201,15 @@ dl-op-to-hls db-list-runs
 ```powershell
 dl-op-to-hls memory-search "Dense 降低 DSP 占用"
 dl-op-to-hls rag-search "Dense reuse factor latency"
+```
+
+带验收合同的工程会按项目、器件、工具链和当前问题召回解释型经验。对于两版均通过功能仿真和综合、且有实测改善的单指令优化，可用经验 ID 生成 Skill 草稿。先查看草稿及其证据，再执行显式批准。新任务只在原经验仍匹配且证据可核验时获得该 Skill 的指导内容。
+
+```powershell
+dl-op-to-hls memory-list
+dl-op-to-hls skill-draft-experience <memory-id> --project-id <project-id>
+dl-op-to-hls skill-show <skill-name>
+dl-op-to-hls skill-promote <skill-name> --version 1.0.0
 ```
 
 ## 命令帮助

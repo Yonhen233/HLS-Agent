@@ -6,6 +6,7 @@ This module is part of the DL-to-HLS Agent Harness. It owns the boundary named b
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 from abc import ABC, abstractmethod
@@ -116,6 +117,9 @@ class BaseSpecialist(ABC):
         context = dict(self.runtime_context)
         context.setdefault("run_id", envelope.run_id)
         context.setdefault("permission_gate", permission_gate)
+        context["todo_id"] = envelope.todo_id
+        context["allowed_tools"] = list(envelope.allowed_tools)
+        context['program_context_tokens'] = envelope.max_context_tokens
         context["principal"] = {
             "type": "specialist",
             "id": self.name,
@@ -135,13 +139,31 @@ class BaseSpecialist(ABC):
         for tool in self.allowed_tools:
             if tool.startswith("workspace."):
                 capabilities.add("workspace.read")
+            elif tool == 'context.read_observation':
+                capabilities.add('context.read')
             elif tool.startswith(("memory.retrieve", "rag.", "trace.")):
                 capabilities.add("memory.read")
             elif tool.startswith("memory."):
                 capabilities.add("memory.write")
-            elif tool.startswith(("hls4ml.", "vivado.")):
+            elif tool.startswith(("hls4ml.", "vivado.", "project.")):
                 capabilities.update({"hls.inspect", "hls.execute"})
         return sorted(capabilities)
+
+    def run_tool_program_loop(self, envelope, tool_registry, permission_gate, *, goal, inputs, completion_check, mode="code"):
+        """Execute a task-scoped multi-tool ReAct loop through the common gateway."""
+        from ..core.code_mode import CodeModeLimits
+        from ..schemas.task_schema import local_execution_budget
+        from .program_loop import ToolProgramLoop
+        # Only the owner's task grants quota; a generated Todo cannot enlarge it.
+        pinned_task = Path(self.runtime_context["run_dir"]) / "normalized_task.json"
+        task = json.loads(pinned_task.read_text(encoding="utf-8")) if pinned_task.is_file() else (envelope.scoped_state.get("task") or {})
+        quota = local_execution_budget(task)
+        return ToolProgramLoop(self.runtime_context["llm_client"], tool_registry,
+            self._tool_context(envelope, permission_gate),
+            [name for name in envelope.allowed_tools if name in self.allowed_tools and name != "project.optimize"],
+            mode=mode, max_turns=quota["max_decisions"], limits=CodeModeLimits(max_calls=quota["max_tool_calls"])).run(
+                goal, inputs=inputs, skill_guidance=envelope.scoped_state.get("skill_guidance"),
+                completion_check=completion_check)
 
     def _call_tool(self, tool_name: str, arguments: dict[str, Any], envelope: ContextEnvelope, tool_registry, permission_gate) -> dict[str, Any]:
         """Implement the internal _call_tool helper.
@@ -350,8 +372,17 @@ class BaseSpecialist(ABC):
         """
         artifact_manager = self.runtime_context.get("artifact_manager")
         relative_dir = f"specialists/{_snake_name(self.name)}"
+        if self.runtime_context.get('dag_readonly_worker'):
+            relative_dir += '/dag/' + hashlib.sha256(envelope.todo_id.encode()).hexdigest()[:24]
         summary_payload = result.to_dict()
         if artifact_manager:
+            # The compatibility files below represent the latest result only.
+            # Keep every task/result version immutable across Replan and resume.
+            identity = hashlib.sha256(json.dumps(summary_payload, sort_keys=True, default=str).encode()).hexdigest()[:20]
+            task_key = hashlib.sha256(envelope.todo_id.encode()).hexdigest()[:20]
+            archived = artifact_manager.write_json(f"{relative_dir}/tasks/{task_key}/{identity}.json",
+                summary_payload, "specialist_task_result")
+            result.artifacts.append({"type": "specialist_task_result", "path": str(archived), "specialist": self.name})
             summary_path = artifact_manager.write_json(f"{relative_dir}/summary.json", summary_payload, "specialist_summary")
             result.artifacts.append({"type": "specialist_summary", "path": str(summary_path), "specialist": self.name})
             trace_path = artifact_manager.write_text(

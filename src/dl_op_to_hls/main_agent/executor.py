@@ -75,6 +75,8 @@ class AgentExecutor:
         Returns:
             The structured value promised by the function signature.
         """
+        if self.context.get("project_coordination") and (result.memory_candidates or result.suggested_todos):
+            raise ValueError("Project specialists return work results; planning and experience admission have separate owners")
         result_dict = result.to_dict()
         compressed = {
             "specialist_name": result.specialist_name,

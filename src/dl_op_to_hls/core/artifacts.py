@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from functools import wraps
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +42,14 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _serialized(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        with self._write_lock:
+            return method(self, *args, **kwargs)
+    return invoke
+
+
 @dataclass
 class ArtifactManager:
     """Coordinate ArtifactManager within the artifacts boundary.
@@ -51,6 +61,7 @@ class ArtifactManager:
     permission_gate: PermissionGate
     hooks: Any | None = None
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    _write_lock: Any = field(default_factory=threading.RLock, repr=False)
 
     def ensure_dir(self, relative_dir: str) -> Path:
         """Execute ensure_dir at the artifacts boundary.
@@ -85,6 +96,7 @@ class ArtifactManager:
         if self.hooks:
             self.hooks.emit(event, {"run_id": self.run_id, **payload})
 
+    @_serialized
     def register_file(self, path: str | Path, artifact_type: str) -> dict[str, Any]:
         """Execute register_file at the artifacts boundary.
 
@@ -122,6 +134,7 @@ class ArtifactManager:
         self.save_manifest()
         return artifact
 
+    @_serialized
     def write_text(self, relative_path: str, content: str, artifact_type: str) -> Path:
         """Execute write_text at the artifacts boundary.
 
@@ -161,6 +174,7 @@ class ArtifactManager:
         """
         return self.write_text(relative_path, json.dumps(payload, indent=2, ensure_ascii=False, default=str), artifact_type)
 
+    @_serialized
     def save_manifest(self) -> Path:
         """Execute save_manifest at the artifacts boundary.
 
